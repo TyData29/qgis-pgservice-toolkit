@@ -2,5 +2,9 @@ __pycache__/
 *.pyc
 journal_conversion.csv
 journal_switch.csv
+journal_repointage.csv
+controle_projets.csv
 _backup_pgservice/
 _backup_switch_service/
+_backup_repointage/
+.pytest_cache/
