@@ -90,6 +90,27 @@ Se lance avec le Python de QGIS, sur un poste qui accede a la base :
 - Code de sortie 0 si rien a signaler, 1 sinon. Le detail est dans le journal CSV.
 - Les mises en page ne sont pas controlees : `repoint_qgis.py` signale celles qui utilisent un champ renomme.
 
+### edit_qgis_datasources.py
+
+Modifie en masse les sources PostgreSQL des couches, sur des fichiers (dossier ou `--liste`) ou sur des projets stockes en base (`--conn`, memes options et meme sauvegarde que `convert_qgis_pgservice_db.py`). Deux operations, separees ou ensemble :
+
+- `--schema ANCIEN=NOUVEAU` (repetable ; plusieurs anciens schemas separes par des virgules, `--schema a,b,c=nouveau`) : les couches qui lisent `ANCIEN."table"` lisent `NOUVEAU."table"`, par exemple pour passer d'un ancien millesime du cadastre au millesime courant. `--tables-cible` (obligatoire) donne la liste des tables du schema cible, une par ligne (un export CSV d'une colonne depuis pgAdmin convient) : une couche dont la table n'y figure pas est laissee intacte (`table_absente_cible`). Un projet qui lit deja plusieurs schemas d'un meme regroupement (les anciens et le nouveau) est laisse intact pour cette operation (`projet_multi_schemas`) : il compare sans doute des millesimes.
+- `--retirer-identifiants ROLE` (repetable) : supprime `user=` et `password=` des couches connectees avec ce role. QGIS utilise alors l'utilisateur du service, ou demande l'identifiant a l'ouverture.
+
+```
+python edit_qgis_datasources.py <racine> --schema ancien=nouveau --tables-cible tables.txt [--apply]
+python edit_qgis_datasources.py --liste panel.txt --retirer-identifiants generique --backup-dir DOSSIER [--apply]
+python edit_qgis_datasources.py --conn "service=prod" [--schema-projets S] [--projet NOM] --schema ancien=nouveau --tables-cible tables.txt [--apply]
+```
+
+Liste des tables du schema cible, avec psql :
+
+```
+psql "service=prod" -X -t -A -c "select table_name from information_schema.tables where table_schema = 'nouveau'" -o tables.txt
+```
+
+Sauvegardes dans `<racine>/_backup_edit_sources/<horodatage>` (ou `--backup-dir`), ou dans `<schema>.qgis_projects_bak` pour les projets en base. Journal : `journal_edit_sources.csv`.
+
 ## Tables de correspondance
 
 Tables qui decrivent les deplacements et renommages de tables et de colonnes d'une base PostgreSQL, et ce que doit lire chaque couche QGIS selon le profil de son projet : [docs/format-correspondance.md](docs/format-correspondance.md). Creation : [sql/correspondance.sql](sql/correspondance.sql).
@@ -97,7 +118,7 @@ Tables qui decrivent les deplacements et renommages de tables et de colonnes d'u
 ## Points communs
 
 - **Simulation par defaut.** Rien n'est ecrit sans `--apply`.
-- **Sauvegarde systematique.** Avant toute ecriture, l'original est copie dans un dossier horodate (`_backup_pgservice`, `_backup_switch_service` ou `_backup_repointage`), ou dans `<schema>.qgis_projects_bak` pour les projets en base.
+- **Sauvegarde systematique.** Avant toute ecriture, l'original est copie dans un dossier horodate (`_backup_pgservice`, `_backup_switch_service`, `_backup_edit_sources` ou `_backup_repointage`), ou dans `<schema>.qgis_projects_bak` pour les projets en base.
 - **Ecriture atomique.** Passage par un fichier temporaire puis remplacement, pour ne jamais laisser un projet tronque si l'ecriture est interrompue (utile sur un partage reseau).
 - **Journal CSV.** Chaque execution produit un journal detaille couche par couche (statut, avant/apres, mot de passe masque).
 - **Perimetre au choix.** Un dossier entier parcouru recursivement, ou une liste explicite de projets (`--liste`, un chemin par ligne) pour cibler un panel de test.
@@ -109,7 +130,7 @@ Tables qui decrivent les deplacements et renommages de tables et de colonnes d'u
 pip install lxml
 ```
 
-Pour `convert_qgis_pgservice_db.py` et `repoint_qgis.py`, en plus : `pip install "psycopg[binary]"` (ou `psycopg2` s'il est deja installe).
+Pour `convert_qgis_pgservice_db.py`, `edit_qgis_datasources.py` en mode base et `repoint_qgis.py`, en plus : `pip install "psycopg[binary]"` (ou `psycopg2` s'il est deja installe).
 
 Tests : `pip install pytest`, puis `python -m pytest tests`.
 
