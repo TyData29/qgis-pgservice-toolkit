@@ -310,7 +310,7 @@ def _renommer(texte: str, colonnes: dict[str, str | None], signaler: Signaler, o
             precedent = jetons[i - 1].group(0) if i > 0 else ""
             suivant = next((j.group(0) for j in jetons[i + 1:] if not j.group(0).isspace()), "")
             appel = suivant == "("
-            variable = precedent == "@"
+            variable = precedent in ("@", "$")  # @variable, $id, $area...
             if nom in colonnes and not appel and not variable and brut.lower() not in MOTS_EXPRESSION:
                 nouveau = colonnes[nom]
                 if nouveau is None:
@@ -375,6 +375,7 @@ NOMS_BRUTS = [
     (".//attributeEditorField", "name"),
     (".//vectorjoins/join", "targetFieldName"),
     (".//Option[@name='field']", "value"),
+    (".//*[@classificationField]", "classificationField"),
 ]
 TEXTES_BRUTS = [".//excludeAttributesWMS/attribute", ".//excludeAttributesWFS/attribute"]
 # (chemin, attribut contenant une expression)
@@ -386,6 +387,7 @@ EXPRESSIONS = [
     (".//expressionfields/field", "expression"),
     (".//conditionalstyles//style", "rule"),
     (".//DiagramCategory/attribute", "field"),
+    (".//*[@classificationAttributeExpression]", "classificationAttributeExpression"),
 ]
 TEXTES_EXPRESSIONS = ["./previewExpression"]
 GABARITS = [(".//actionsetting", "action")]
@@ -678,12 +680,13 @@ def collecter_projets(racine: Path | None, liste: Path | None, backup_dir: Path 
                 continue
             chemins.append(p)
         return chemins
-    # Les sauvegardes de tous les scripts du toolkit (_backup_*) ne sont jamais
+    # Les sauvegardes (_backup_* et tout le dossier --backup-dir) ne sont jamais
     # retraitees : elles contiennent les anciens noms et servent au retour arriere.
+    exclu = backup_dir.resolve() if backup_dir is not None else None
     return sorted(
         p for p in list(racine.rglob("*.qgs")) + list(racine.rglob("*.qgz"))
         if not any(part.startswith(BACKUP_PREFIX) for part in p.relative_to(racine).parts)
-        and (backup_dir is None or backup_dir not in p.parents)
+        and (exclu is None or exclu not in p.resolve().parents)
     )
 
 
@@ -733,7 +736,7 @@ def main() -> None:
     rows: list[dict] = []
     n_modifies = n_illisibles = 0
     echecs: list[tuple[Path, str]] = []
-    projets = collecter_projets(args.racine, args.liste, backup_dir)
+    projets = collecter_projets(args.racine, args.liste, base_sauvegarde)
 
     for path in projets:
         try:

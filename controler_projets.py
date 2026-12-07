@@ -4,9 +4,11 @@
 Ouvre chaque projet .qgs/.qgz avec QGIS, sans affichage et sans rien modifier,
 puis verifie pour chaque couche PostgreSQL :
 
-- que la couche s'ouvre (table presente, droits suffisants, cle valide) ;
-- que les champs utilises existent dans la couche : style, etiquettes,
-  proprietes definies par les donnees, expression d'affichage, infobulle,
+- que la couche s'ouvre (table presente, droits suffisants, cle valide),
+  vecteur ou raster ;
+- pour les couches vecteur, que les champs utilises existent dans la couche :
+  style, etiquettes, diagrammes, proprietes definies par les donnees,
+  expression d'affichage, infobulle,
   valeurs par defaut, contraintes, champs virtuels, colonnes de la table
   attributaire ;
 - que les jointures, les relations et les widgets "Relation de valeur"
@@ -50,6 +52,7 @@ except ImportError:
     sys.exit("Ce script se lance avec le Python de QGIS (python-qgis-ltr.bat ou python-qgis.bat).")
 
 BACKUP_PREFIX = "_backup_"
+PG_PROVIDERS = {"postgres", "postgresraster"}
 LOG_FIELDS = ["chemin_projet", "id_couche", "nom_couche", "statut", "detail"]
 GABARIT_RE = re.compile(r"\[%(.*?)%\]", re.S)
 
@@ -137,10 +140,24 @@ def verifier_style(couche: QgsVectorLayer, champs, ctrl: Controle) -> None:
         verifier_proprietes(s.dataDefinedProperties(), champs, "etiquette", couche, ctrl)
 
 
-def verifier_couche(couche: QgsVectorLayer, projet: QgsProject, ctrl: Controle) -> None:
+def verifier_diagramme(couche: QgsVectorLayer, champs, ctrl: Controle) -> None:
+    diagramme = couche.diagramRenderer()
+    if diagramme is None:
+        return
+    for col in diagramme.referencedFields(QgsExpressionContext()):
+        if col and col != QgsFeatureRequest.ALL_ATTRIBUTES:
+            verifier_champ(col, champs, "diagramme", couche, ctrl)
+    reglages = couche.diagramLayerSettings()
+    if reglages is not None:
+        verifier_proprietes(reglages.dataDefinedProperties(), champs, "diagramme", couche, ctrl)
+
+
+def verifier_couche(couche: QgsVectorLayer, projet: QgsProject, invalides: set[str], ctrl: Controle) -> None:
+    """invalides : couches deja signalees comme invalides, pour ne pas les signaler deux fois."""
     champs = noms(couche.fields())
 
     verifier_style(couche, champs, ctrl)
+    verifier_diagramme(couche, champs, ctrl)
     verifier_expression(couche.displayExpression(), champs, "expression d'affichage", couche, ctrl)
     for m in GABARIT_RE.finditer(couche.mapTipTemplate() or ""):
         verifier_expression(m.group(1), champs, "infobulle", couche, ctrl)
@@ -157,7 +174,10 @@ def verifier_couche(couche: QgsVectorLayer, projet: QgsProject, ctrl: Controle) 
             liee = projet.mapLayer(config.get("Layer", ""))
             if liee is None:
                 ctrl.signaler(couche, "relation_de_valeur_invalide", f"{f.name()} : couche liee absente du projet")
-            elif liee.isValid():
+            elif not liee.isValid():
+                if liee.id() not in invalides:
+                    ctrl.signaler(couche, "relation_de_valeur_invalide", f"{f.name()} : couche liee invalide ({liee.name()})")
+            else:
                 champs_lies = noms(liee.fields())
                 for cle in ("Key", "Value"):
                     verifier_champ(config.get(cle), champs_lies, f"relation de valeur de {f.name()} ({cle})", couche, ctrl)
@@ -172,7 +192,10 @@ def verifier_couche(couche: QgsVectorLayer, projet: QgsProject, ctrl: Controle) 
             ctrl.signaler(couche, "jointure_invalide", f"couche jointe absente : {jointure.joinLayerId()}")
             continue
         verifier_champ(jointure.targetFieldName(), champs, "jointure (champ de la couche)", couche, ctrl)
-        if jointe.isValid():
+        if not jointe.isValid():
+            if jointe.id() not in invalides:
+                ctrl.signaler(couche, "jointure_invalide", f"couche jointe invalide : {jointe.name()}")
+        else:
             champs_joints = noms(jointe.fields())
             verifier_champ(jointure.joinFieldName(), champs_joints, f"jointure (champ de {jointe.name()})", couche, ctrl)
             for nom in jointure.joinFieldNamesSubset() or []:
@@ -180,7 +203,7 @@ def verifier_couche(couche: QgsVectorLayer, projet: QgsProject, ctrl: Controle) 
 
 
 def couche_visee(couche, services: set[str], dbnames: set[str]) -> bool:
-    if not isinstance(couche, QgsVectorLayer) or couche.providerType() != "postgres":
+    if couche.providerType() not in PG_PROVIDERS:
         return False
     if not services and not dbnames:
         return True
@@ -192,27 +215,27 @@ def controler_projet(path: Path, services: set[str], dbnames: set[str], rows: li
     ctrl = Controle(str(path), rows)
     projet = QgsProject.instance()
     projet.clear()
-    drapeaux = (
-        Qgis.ProjectReadFlag.DontLoadLayouts
-        | Qgis.ProjectReadFlag.DontLoad3DViews
-        | Qgis.ProjectReadFlag.TrustLayerMetadata
-    )
+    # Pas de TrustLayerMetadata : QGIS fait ses controles habituels a l'ouverture
+    # (unicite de la cle d'une vue, type de geometrie, SRID).
+    drapeaux = Qgis.ProjectReadFlag.DontLoadLayouts | Qgis.ProjectReadFlag.DontLoad3DViews
     if not projet.read(str(path), drapeaux):
         ctrl.signaler(None, "projet_illisible", projet.error() or "lecture impossible")
         return ctrl.nb
 
     couches = [c for c in projet.mapLayers().values() if couche_visee(c, services, dbnames)]
+    invalides = {c.id() for c in couches if not c.isValid()}
     for couche in couches:
         if not couche.isValid():
             ctrl.signaler(couche, "couche_invalide", QgsDataSourceUri.removePassword(couche.source()))
             continue
+        if not isinstance(couche, QgsVectorLayer):  # raster : seule l'ouverture est controlee
+            continue
         try:
-            verifier_couche(couche, projet, ctrl)
+            verifier_couche(couche, projet, invalides, ctrl)
         except Exception as exc:  # un controle qui plante ne doit pas arreter les autres
             ctrl.signaler(couche, "erreur_controle", f"{exc.__class__.__name__}: {exc}")
 
     ids = {c.id() for c in couches}
-    invalides = {c.id() for c in couches if not c.isValid()}
     for relation in projet.relationManager().relations().values():
         couches_rel = {relation.referencingLayerId(), relation.referencedLayerId()}
         # Une relation sur une couche invalide est invalide aussi : la couche est deja signalee.

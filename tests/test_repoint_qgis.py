@@ -11,6 +11,8 @@ from repoint_qgis import (  # noqa: E402
     Correspondance,
     Projet,
     SourcePg,
+    collecter_projets,
+    renommer_champs_couche,
     renommer_expression,
     renommer_gabarit,
     renommer_sql,
@@ -273,7 +275,35 @@ def test_expression_chaines_et_fonctions():
     sig = lambda s, d: log.append(s)
     assert renommer_expression("upper(nom) || 'nom' || @nom", cols, sig, "t") == "upper(libelle) || 'nom' || @nom"
     assert renommer_expression("nom(3)", cols, sig, "t") == "nom(3)"
+    assert renommer_expression("$id = id", {"id": "gid"}, sig, "t") == "$id = gid"
     assert renommer_gabarit("<b>nom</b> [% \"Date pose\" %]", cols, sig, "t") == "<b>nom</b> [% \"date_pose\" %]"
+
+
+def test_diagrammes_et_proprietes_definies_par_les_donnees():
+    m = etree.fromstring("""<maplayer>
+      <LinearlyInterpolatedDiagramRenderer classificationField="Diametre"/>
+      <LinearlyInterpolatedDiagramRenderer classificationAttributeExpression="&quot;Diametre&quot; / 10"/>
+      <data-defined-properties><Option type="Map"><Option name="properties" type="Map">
+        <Option name="size" type="Map"><Option name="field" type="QString" value="Diametre"/><Option name="type" type="int" value="2"/></Option>
+        <Option name="color" type="Map"><Option name="expression" type="QString" value="&quot;Date pose&quot; is null"/><Option name="type" type="int" value="3"/></Option>
+      </Option></Option></data-defined-properties>
+    </maplayer>""")
+    renommer_champs_couche(m, {"Diametre": "diametre_mm", "Date pose": "date_pose"}, lambda *_: None)
+    rendus = m.findall("LinearlyInterpolatedDiagramRenderer")
+    assert rendus[0].get("classificationField") == "diametre_mm"
+    assert rendus[1].get("classificationAttributeExpression") == '"diametre_mm" / 10'
+    options = {o.get("name"): o.get("value") for o in m.iter("Option") if o.get("value")}
+    assert options["field"] == "diametre_mm"
+    assert options["expression"] == '"date_pose" is null'
+
+
+def test_sauvegardes_exclues(tmp_path):
+    (tmp_path / "eau").mkdir()
+    (tmp_path / "eau" / "projet.qgs").write_text("x")
+    for dossier in ("sauvegardes/20261201_100000", "sauvegardes/20261205_100000", "_backup_switch_service/1"):
+        (tmp_path / dossier).mkdir(parents=True)
+        (tmp_path / dossier / "projet.qgs").write_text("x")
+    assert collecter_projets(tmp_path, None, tmp_path / "sauvegardes") == [tmp_path / "eau" / "projet.qgs"]
 
 
 def test_sql_minuscules():
