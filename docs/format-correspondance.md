@@ -4,14 +4,14 @@ Les tables de correspondance decrivent ce que deviennent les tables, vues et col
 
 Elles vivent dans la base reorganisee, dans le schema `reorga_cfg` (nom par defaut des outils, modifiable avec leur option `--schema`). On les cree avec [sql/correspondance.sql](../sql/correspondance.sql), qui peut etre relance sans risque. On les remplit a la main (pgAdmin, ou QGIS avec des listes deroulantes) ou par script.
 
-Version du format : 1.
+Version du format : 2. Le script de creation ajoute aux tables existantes ce qui leur manque.
 
 ## Les tables
 
 | Table | Une ligne par | Contenu |
 |---|---|---|
 | `profil` | profil d'acces | Nom et description : `saisie_eau`, `consultation`, `cadastre_proprietaires`... |
-| `relation` | table ou vue actuelle | Nouvel emplacement physique, lot, action (`repointer` ou `signaler`). |
+| `relation` | table ou vue actuelle | Nouvel emplacement physique, lot, action (`repointer` ou `signaler`), etat d'avancement, note de travail. |
 | `cible` | relation et profil | Relation que lit une couche selon le profil du projet, avec sa cle, son type de geometrie et son SRID. Un profil vide est la cible par defaut. |
 | `colonne` | colonne renommee | Ancien et nouveau nom. Un profil vide vaut pour toutes les cibles. Un nouveau nom vide : la colonne n'existe pas dans la cible. |
 | `projet_profil` | regle | Motif de chemin de projet et profil associe, examines dans l'ordre. |
@@ -23,6 +23,22 @@ Chaque table a une cle technique `id`, necessaire pour editer dans pgAdmin et da
 Les noms de schemas, tables et colonnes sont ecrits exactement comme dans la base, sans guillemets : majuscules, accents et espaces compris (`Zonage PLU`, pas `"Zonage PLU"`).
 
 On peut ajouter des colonnes ou des tables pour un autre usage (provenance de la donnee, type cible...) : les outils ne lisent que celles decrites ici.
+
+## Avancement
+
+La colonne `etat` de `relation` dit ou en est la base pour chaque relation :
+
+| Etat | La base | Pose par |
+|---|---|---|
+| `a_faire` | n'a pas change | valeur par defaut, script annuler |
+| `applique` | relation deplacee ou renommee, vue de transition a l'ancien nom | script appliquer |
+| `termine` | vue de transition retiree | script fin_transition |
+
+Les scripts SQL generes a partir de la correspondance mettent l'etat a jour dans la meme transaction que leurs changements : l'etat suit la base ou ils ont ete passes. `etat_le` garde la date du dernier changement. Une relation traitee a la main (supprimee, par exemple) se passe a la main en `termine`.
+
+Les lignes restent dans les tables une fois traitees : le repointage d'un projet retrouve plus tard en a encore besoin, et les noms d'arrivee qu'elles occupent restent controles. Pour ne voir que le travail en cours, filtrer sur `etat <> 'termine'` (filtre de pgAdmin ou de la couche QGIS).
+
+La correspondance de reference est celle de la base de production. La base de test en recoit une copie avant chaque essai : une copie dans l'autre sens remettrait en production l'etat de la base de test.
 
 ## Ce que lit une couche
 

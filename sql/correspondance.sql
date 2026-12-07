@@ -28,6 +28,10 @@ create table if not exists relation (
     unique (ancien_schema, ancienne_table),
     check (action = 'signaler' or (nouveau_schema is not null and nouvelle_table is not null))
 );
+-- Avancement : ajoute aussi aux tables creees avec une version precedente du script.
+alter table relation add column if not exists etat text not null default 'a_faire'
+    check (etat in ('a_faire', 'applique', 'termine'));
+alter table relation add column if not exists etat_le timestamptz;
 
 -- Ce que lit une couche, selon le profil du projet (profil vide : cible par defaut)
 create table if not exists cible (
@@ -84,6 +88,9 @@ comment on column relation.ancienne_table is 'Table ou vue actuelle, ecrite exac
 comment on column relation.nouveau_schema is 'Schema de destination de la relation. Cible par defaut des couches si aucune ligne de cible ne s''applique.';
 comment on column relation.nouvelle_table is 'Nom de destination de la relation.';
 comment on column relation.action is 'repointer : les couches sont reecrites vers leur cible. signaler : les couches ne sont pas modifiees, elles sont listees (relation supprimee ou archivee).';
+comment on column relation.etat is 'a_faire : la base n''a pas change. applique : relation deplacee, vue de transition a l''ancien nom. termine : vue de transition retiree. Mis a jour par les scripts generes (appliquer, annuler, fin_transition), ou a la main pour une relation traitee autrement.';
+comment on column relation.etat_le is 'Date du dernier changement d''etat.';
+comment on column relation.commentaire is 'Note de travail (point a verifier, decision a prendre). N''est pas reporte dans la base.';
 
 comment on table cible is 'Relation que lit une couche selon le profil de son projet, quand ce n''est pas le nouvel emplacement physique (vue de consultation, vue sans donnees personnelles...).';
 comment on column cible.profil_id is 'Profil concerne. Vide : cible par defaut, pour les projets dont le profil n''a pas de ligne.';
