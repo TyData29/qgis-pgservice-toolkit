@@ -67,8 +67,9 @@ PG_PROVIDERS = {"postgres", "postgresraster"}
 PARAMS_REMPLACES = ("host", "port", "dbname")
 BACKUP_DIRNAME = "_backup_pgservice"
 
-# Valeur entre guillemets simples (apostrophe doublee geree), ou non quotee.
-TOKEN_RE = re.compile(r"(?P<ws>\s*)(?P<key>\w+)=(?P<val>'(?:[^']|'')*'|\S*)")
+# Valeur entre apostrophes, ou sans. Dans une valeur entre apostrophes, QGIS (comme libpq)
+# ecrit \' et \\ pour une apostrophe et un antislash.
+TOKEN_RE = re.compile(r"(?P<ws>\s*)(?P<key>\w+)=(?P<val>'(?:[^'\\]|\\.)*'|\S*)")
 
 LOG_FIELDS = [
     "chemin_projet",
@@ -84,7 +85,7 @@ LOG_FIELDS = [
 
 def _unescape(val: str) -> str:
     if len(val) >= 2 and val.startswith("'") and val.endswith("'"):
-        return val[1:-1].replace("''", "'")
+        return re.sub(r"\\(.)", r"\1", val[1:-1])
     if len(val) >= 2 and val.startswith('"') and val.endswith('"'):
         return val[1:-1]
     return val
@@ -98,7 +99,7 @@ def get_param(datasource: str, key: str) -> str | None:
 
 
 def mask_password(datasource: str) -> str:
-    m = re.search(r"password='(?:[^']|'')*'", datasource)
+    m = re.search(r"password='(?:[^'\\]|\\.)*'", datasource)
     if m:
         return datasource[: m.start()] + "password='***'" + datasource[m.end() :]
     m = re.search(r"password=\S+", datasource)

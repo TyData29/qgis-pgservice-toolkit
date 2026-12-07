@@ -19,7 +19,8 @@ Signale sans modifier, dans le journal :
 - les champs absents de la cible encore utilises ;
 - les noms de champs ecrits sans guillemets dans une expression, remplaces
   mais a verifier ;
-- les mises en page qui utilisent une couche dont des champs changent de nom.
+- les mises en page qui utilisent une couche dont des champs changent de nom ;
+- les filtres de widgets "Relation de valeur" qui utilisent current_parent_value().
 
 Seules les couches de la base visee sont traitees : --service et/ou --dbname
 (au moins un des deux, repetables).
@@ -339,6 +340,18 @@ def renommer_gabarit(texte, colonnes, signaler, ou) -> str:
     return GABARIT_RE.sub(lambda m: "[%" + renommer_expression(m.group(1), colonnes, signaler, ou) + "%]", texte)
 
 
+CURRENT_VALUE_RE = re.compile(r"(\bcurrent_value\s*\(\s*')((?:[^'\\]|''|\\.)*)('\s*\))")
+
+
+def renommer_current_value(expr, colonnes, signaler, ou) -> str:
+    """current_value('champ') : le nom de champ est une chaine, pas un identifiant."""
+    def remplacer(m):
+        nom = m.group(2).replace("''", "'")
+        nouveau = renommer_nom(nom, colonnes, signaler, ou)
+        return m.group(1) + nouveau.replace("'", "''") + m.group(3) if nouveau != nom else m.group(0)
+    return CURRENT_VALUE_RE.sub(remplacer, expr)
+
+
 def renommer_nom(nom, colonnes, signaler, ou) -> str:
     """Nom de champ brut (pas une expression)."""
     if nom in colonnes:
@@ -390,6 +403,9 @@ EXPRESSIONS = [
     (".//*[@classificationAttributeExpression]", "classificationAttributeExpression"),
 ]
 TEXTES_EXPRESSIONS = ["./previewExpression"]
+# Options d'un widget "Relation de valeur" qui designent des champs de la couche liee.
+VALUE_RELATION_NOMS = ("Key", "Value", "Group", "OrderByFieldName")
+VALUE_RELATION_EXPRESSIONS = ("Description", "FilterExpression")
 GABARITS = [(".//actionsetting", "action")]
 TEXTES_GABARITS = ["./mapTip"]
 
@@ -589,9 +605,19 @@ class Projet:
                     id_porteuse = porteuse.findtext("id") or ""
                     renommer_champs_couche(porteuse, joints, signaleur(id_porteuse))
 
-        # Relations du projet et relations enregistrees dans les couches.
+        # Relations du projet, et copies enregistrees dans chaque couche (relations faibles) :
+        # sous <referencedLayers>, la couche porteuse est la fille et layerId la mere ;
+        # sous <referencingLayers>, l'inverse.
         for rel in root.iter("relation"):
             id_fille, id_mere = rel.get("referencingLayer"), rel.get("referencedLayer")
+            parent = rel.getparent()
+            if id_fille is None and id_mere is None and parent is not None:
+                porteuse = next(rel.iterancestors("maplayer"), None)
+                id_porteuse = porteuse.findtext("id") if porteuse is not None else None
+                if parent.tag == "referencedLayers":
+                    id_fille, id_mere = id_porteuse, rel.get("layerId")
+                elif parent.tag == "referencingLayers":
+                    id_fille, id_mere = rel.get("layerId"), id_porteuse
             for ref in rel.iterfind("fieldRef"):
                 if ref.get("referencingField") and colonnes_de(id_fille):
                     ref.set("referencingField", renommer_nom(ref.get("referencingField"), colonnes_de(id_fille),
@@ -603,21 +629,33 @@ class Projet:
             if id_autre in repointees and rel.get("dataSource"):
                 rel.set("dataSource", repointees[id_autre].source)
 
-        # Widgets "Relation de valeur" : Key et Value sont des champs de la couche liee.
+        # Widgets "Relation de valeur" : les options designent des champs de la couche liee,
+        # sauf current_value('champ') dans le filtre, qui designe un champ du formulaire.
         for widget in root.iterfind(".//editWidget[@type='ValueRelation']"):
             options = {o.get("name"): o for o in widget.iter("Option") if o.get("name")}
             id_liee = options["Layer"].get("value") if "Layer" in options else None
+            porteuse = next(widget.iterancestors("maplayer"), None)
+            id_form = porteuse.findtext("id") if porteuse is not None else None
             if id_liee in repointees:
                 colonnes, signaler = colonnes_de(id_liee), signaleur(id_liee)
-                for nom_option in ("Key", "Value"):
+                for nom_option in VALUE_RELATION_NOMS:
                     opt = options.get(nom_option)
                     if opt is not None and opt.get("value"):
                         opt.set("value", renommer_nom(opt.get("value"), colonnes, signaler, f"ValueRelation@{nom_option}"))
+                for nom_option in VALUE_RELATION_EXPRESSIONS:
+                    opt = options.get(nom_option)
+                    if opt is not None and opt.get("value"):
+                        opt.set("value", renommer_expression(opt.get("value"), colonnes, signaler, f"ValueRelation@{nom_option}"))
                 if "LayerSource" in options:
                     options["LayerSource"].set("value", repointees[id_liee].source)
-                if "FilterExpression" in options and options["FilterExpression"].get("value"):
-                    ligne("a_verifier", id_liee, noms.get(id_liee, ""),
-                          detail="filtre d'un widget Relation de valeur : a relire")
+            filtre = options.get("FilterExpression")
+            if filtre is not None and filtre.get("value"):
+                if colonnes_de(id_form):
+                    filtre.set("value", renommer_current_value(filtre.get("value"), colonnes_de(id_form),
+                                                               signaleur(id_form), "ValueRelation@FilterExpression"))
+                if "current_parent_value" in filtre.get("value") and (id_liee in repointees or id_form in repointees):
+                    ligne("a_verifier", id_form or "", noms.get(id_form, ""),
+                          detail="current_parent_value dans le filtre d'un widget Relation de valeur : a relire")
 
         # Arbre des couches : copie de la source.
         for noeud in root.iter("layer-tree-layer"):

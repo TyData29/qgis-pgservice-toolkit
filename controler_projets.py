@@ -55,6 +55,7 @@ BACKUP_PREFIX = "_backup_"
 PG_PROVIDERS = {"postgres", "postgresraster"}
 LOG_FIELDS = ["chemin_projet", "id_couche", "nom_couche", "statut", "detail"]
 GABARIT_RE = re.compile(r"\[%(.*?)%\]", re.S)
+CURRENT_VALUE_RE = re.compile(r"\bcurrent_value\s*\(\s*'((?:[^'\\]|''|\\.)*)'\s*\)")
 
 
 class Controle:
@@ -179,8 +180,14 @@ def verifier_couche(couche: QgsVectorLayer, projet: QgsProject, invalides: set[s
                     ctrl.signaler(couche, "relation_de_valeur_invalide", f"{f.name()} : couche liee invalide ({liee.name()})")
             else:
                 champs_lies = noms(liee.fields())
-                for cle in ("Key", "Value"):
+                cles = ["Key", "Value", "Group"] + (["OrderByFieldName"] if config.get("OrderByField") else [])
+                for cle in cles:
                     verifier_champ(config.get(cle), champs_lies, f"relation de valeur de {f.name()} ({cle})", couche, ctrl)
+                for cle in ("Description", "FilterExpression"):
+                    verifier_expression(config.get(cle), champs_lies, f"relation de valeur de {f.name()} ({cle})", couche, ctrl)
+            # current_value('champ') dans le filtre : champ du formulaire, donc de cette couche.
+            for m in CURRENT_VALUE_RE.finditer(config.get("FilterExpression") or ""):
+                verifier_champ(m.group(1).replace("''", "'"), champs, f"relation de valeur de {f.name()} (current_value)", couche, ctrl)
 
     for colonne in couche.attributeTableConfig().columns():
         if colonne.type == QgsAttributeTableConfig.Field:

@@ -12,6 +12,8 @@ from repoint_qgis import (  # noqa: E402
     Projet,
     SourcePg,
     collecter_projets,
+    ecrire_cle,
+    lire_cle,
     renommer_champs_couche,
     renommer_expression,
     renommer_gabarit,
@@ -65,6 +67,9 @@ PROJET = f"""<!DOCTYPE qgis PUBLIC 'http://mrcc.com/qgis.dtd' 'SYSTEM'>
               <Option name="LayerSource" type="QString" value="{DS_SECTEUR.replace('"', '&quot;')}"/>
               <Option name="Key" type="QString" value="id"/>
               <Option name="Value" type="QString" value="Nom secteur"/>
+              <Option name="Group" type="QString" value="Nom secteur"/>
+              <Option name="Description" type="QString" value="upper(&quot;Nom secteur&quot;)"/>
+              <Option name="FilterExpression" type="QString" value="&quot;Nom secteur&quot; &lt;&gt; '' and id = current_value('Secteur')"/>
             </Option></config>
           </editWidget>
         </field>
@@ -77,12 +82,18 @@ PROJET = f"""<!DOCTYPE qgis PUBLIC 'http://mrcc.com/qgis.dtd' 'SYSTEM'>
       <attributeEditorForm><attributeEditorField name="commentaire_old" index="3"/></attributeEditorForm>
       <previewExpression>"gid" || ' ' || Diametre</previewExpression>
       <mapTip enabled="1">L'eau : [% "Diametre" %] mm</mapTip>
+      <referencedLayers>
+        <relation id="rel_1" layerId="secteur_1" strength="Association"><fieldRef referencingField="Secteur" referencedField="id"/></relation>
+      </referencedLayers>
     </maplayer>
     <maplayer type="vector">
       <id>secteur_1</id>
       <datasource>{DS_SECTEUR}</datasource>
       <layername>Secteurs</layername>
       <provider>postgres</provider>
+      <referencingLayers>
+        <relation id="rel_1" layerId="cana_1" strength="Association"><fieldRef referencingField="Secteur" referencedField="id"/></relation>
+      </referencingLayers>
     </maplayer>
     <maplayer type="vector">
       <id>parcelle_1</id>
@@ -205,8 +216,16 @@ def test_references_entre_couches():
     assert root.find(".//expressionfields/field").get("expression") == 'upper("Secteurs_nom")'
     ref = root.find(".//relations/relation/fieldRef")
     assert ref.get("referencingField") == "secteur_id"
+    # Copies de la relation dans chaque couche : le champ de la fille est renomme des deux cotes.
+    for porteuse in ("cana_1", "secteur_1"):
+        ref = couche(root, porteuse).find(".//relation/fieldRef")
+        assert (ref.get("referencingField"), ref.get("referencedField")) == ("secteur_id", "id")
     options = {o.get("name"): o.get("value") for o in root.iter("Option") if o.get("name")}
     assert options["Value"] == "nom"
+    assert options["Group"] == "nom"
+    assert options["Description"] == 'upper("nom")'
+    # current_value() designe un champ du formulaire (canalisations), le reste un champ des secteurs.
+    assert options["FilterExpression"] == "\"nom\" <> '' and id = current_value('secteur_id')"
     assert 'table="eau"."aep_secteur"' in options["LayerSource"]
     assert 'table="eau"."aep_canalisation"' in root.find(".//layer-tree-layer").get("source")
 
@@ -319,3 +338,13 @@ def test_source_lecture_ecriture():
     assert (s.schema, s.table, s.geom) == ("reseaux", "Canalisation AEP", "the_geom")
     assert s.ecrire() == DS_CANA
     assert SourcePg.lire('service=sig table="(select 1)" ') is None
+
+
+def test_echappement_comme_qgis():
+    # QGIS ecrit \' et \\ dans une valeur entre apostrophes : lecture et ecriture alignees.
+    s = SourcePg.lire("service='sig' key='gid' srid=2154 table=\"a\".\"b\" (geom)")
+    s.poser_param("key", ecrire_cle(["l'id\\x"]))
+    assert "key='l\\'id\\\\x'" in s.ecrire()
+    relue = SourcePg.lire(s.ecrire())
+    assert lire_cle(relue.param("key")) == ["l'id\\x"]
+    assert relue.param("srid") == "2154"
