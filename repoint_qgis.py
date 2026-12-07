@@ -26,7 +26,7 @@ Seules les couches de la base visee sont traitees : --service et/ou --dbname
 (au moins un des deux, repetables).
 
 Usage :
-    python repoint_qgis.py <racine> --conn "service=sig" --service sig [--schema cfg_reorga]
+    python repoint_qgis.py <racine> --conn "service=sig" --service sig [--schema reorga_cfg]
         [--lot LOT] [--apply] [--backup-dir DOSSIER] [--log FICHIER]
     python repoint_qgis.py --liste panel.txt --conn "service=sig" --service sig --backup-dir DOSSIER [--apply]
 
@@ -51,7 +51,7 @@ from convert_qgis_pgservice import TOKEN_RE, etree, get_param, mask_password, no
 PG_PROVIDERS = {"postgres", "postgresraster"}
 BACKUP_PREFIX = "_backup_"
 BACKUP_DIRNAME = "_backup_repointage"
-SCHEMA_DEFAUT = "cfg_reorga"
+SCHEMA_DEFAUT = "reorga_cfg"
 
 LOG_FIELDS = [
     "chemin_projet",
