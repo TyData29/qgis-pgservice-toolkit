@@ -53,6 +53,45 @@ Avec `<racine>`, les sauvegardes vont par defaut dans `<racine>/_backup_switch_s
 
 Une couche qui porte deja le service cible est laissee telle quelle : relancer le script deux fois de suite ne produit rien de plus.
 
+### repoint_qgis.py
+
+Repointe les couches PostgreSQL des projets `.qgs`/`.qgz` apres une reorganisation de la base : tables deplacees ou renommees, colonnes renommees. Les changements sont lus dans les tables de correspondance (voir plus bas), dans la base elle-meme.
+
+```
+python repoint_qgis.py <racine> --conn "service=sig" --service sig [--schema cfg_reorga] [--lot LOT] [--apply] [--backup-dir DOSSIER] [--log FICHIER]
+python repoint_qgis.py --liste panel.txt --conn "service=sig" --service sig --backup-dir DOSSIER [--apply] ...
+```
+
+- Seules les couches de la base visee sont traitees : `--service` et/ou `--dbname`, au moins un des deux, repetables.
+- Ce qui est reecrit : la source de la couche (schema, table, cle, colonne geometrique, type, SRID, filtre), les noms de champs de la couche (configuration, alias, valeurs par defaut, contraintes, table attributaire, formulaire, style, etiquettes, diagrammes, proprietes definies par les donnees, champs virtuels, infobulles, actions), les references entre couches (jointures et champs joints, relations et leurs copies dans chaque couche, widgets "Relation de valeur" avec cle, valeur, groupe, tri, description et filtre, source dans l'arbre des couches).
+- La cible de chaque couche depend du profil du projet : par exemple une vue sans donnees personnelles par defaut, la table complete pour les projets des agents autorises.
+- Ce qui est signale dans le journal sans etre modifie : les couches des relations supprimees ou archivees, les champs absents de la cible quand ils sont utilises (style, expression, formulaire...), les mises en page qui utilisent un champ renomme, les filtres de widgets "Relation de valeur" qui utilisent `current_parent_value()`. Les noms de champs ecrits sans guillemets dans une expression sont remplaces et signales.
+- `--lot` (repetable) limite le passage aux relations d'un lot.
+- La correspondance est controlee avant tout traitement : une incoherence arrete le script sans rien modifier.
+
+Les sauvegardes vont par defaut dans `<racine>/_backup_repointage/<horodatage>`. Les dossiers `_backup_*` sous la racine et le dossier `--backup-dir` ne sont jamais parcourus.
+
+Relancer le script ne change rien aux couches deja repointees.
+
+Apres un passage, lancer `controler_projets.py` pour verifier que les projets s'ouvrent.
+
+### controler_projets.py
+
+Ouvre chaque projet avec QGIS, sans affichage et sans rien modifier, et liste ce qui ne marche plus : couches vecteur ou raster qui ne s'ouvrent pas, champs inconnus (style, etiquettes, diagrammes, proprietes definies par les donnees, expression d'affichage, infobulle, valeurs par defaut, contraintes, champs virtuels, table attributaire), jointures, relations et widgets "Relation de valeur" qui designent un champ ou une couche absente ou invalide.
+
+Les couches sont ouvertes avec les controles habituels de QGIS, dont l'unicite de la cle d'une vue, comme a l'ouverture du projet par un agent.
+
+Se lance avec le Python de QGIS, sur un poste qui accede a la base :
+
+```
+"C:\Program Files\QGIS 3.40.10\bin\python-qgis-ltr.bat" controler_projets.py <racine> [--service NOM] [--dbname NOM] [--log controle_projets.csv]
+"C:\Program Files\QGIS 3.40.10\bin\python-qgis-ltr.bat" controler_projets.py --liste panel.txt ...
+```
+
+- `--service` et `--dbname` (repetables) limitent le controle aux couches d'une base. Sans eux, toutes les couches PostgreSQL sont controlees.
+- Code de sortie 0 si rien a signaler, 1 sinon. Le detail est dans le journal CSV.
+- Les mises en page ne sont pas controlees : `repoint_qgis.py` signale celles qui utilisent un champ renomme.
+
 ### edit_qgis_datasources.py
 
 Modifie en masse les sources PostgreSQL des couches, sur des fichiers (dossier ou `--liste`) ou sur des projets stockes en base (`--conn`, memes options et meme sauvegarde que `convert_qgis_pgservice_db.py`). Deux operations, separees ou ensemble :
@@ -74,10 +113,14 @@ psql "service=prod" -X -t -A -c "select table_name from information_schema.table
 
 Sauvegardes dans `<racine>/_backup_edit_sources/<horodatage>` (ou `--backup-dir`), ou dans `<schema>.qgis_projects_bak` pour les projets en base. Journal : `journal_edit_sources.csv`.
 
+## Tables de correspondance
+
+Tables qui decrivent les deplacements et renommages de tables et de colonnes d'une base PostgreSQL, et ce que doit lire chaque couche QGIS selon le profil de son projet : [docs/format-correspondance.md](docs/format-correspondance.md). Creation : [sql/correspondance.sql](sql/correspondance.sql).
+
 ## Points communs
 
 - **Simulation par defaut.** Rien n'est ecrit sans `--apply`.
-- **Sauvegarde systematique.** Avant toute ecriture, l'original est copie dans un dossier horodate (`_backup_pgservice` ou `_backup_switch_service`), ou dans `<schema>.qgis_projects_bak` pour les projets en base.
+- **Sauvegarde systematique.** Avant toute ecriture, l'original est copie dans un dossier horodate (`_backup_pgservice`, `_backup_switch_service`, `_backup_edit_sources` ou `_backup_repointage`), ou dans `<schema>.qgis_projects_bak` pour les projets en base.
 - **Ecriture atomique.** Passage par un fichier temporaire puis remplacement, pour ne jamais laisser un projet tronque si l'ecriture est interrompue (utile sur un partage reseau).
 - **Journal CSV.** Chaque execution produit un journal detaille couche par couche (statut, avant/apres, mot de passe masque).
 - **Perimetre au choix.** Un dossier entier parcouru recursivement, ou une liste explicite de projets (`--liste`, un chemin par ligne) pour cibler un panel de test.
@@ -89,7 +132,9 @@ Sauvegardes dans `<racine>/_backup_edit_sources/<horodatage>` (ou `--backup-dir`
 pip install lxml
 ```
 
-Pour `convert_qgis_pgservice_db.py`, en plus : `pip install "psycopg[binary]"` (ou `psycopg2` s'il est deja installe).
+Pour `convert_qgis_pgservice_db.py`, `edit_qgis_datasources.py` en mode base et `repoint_qgis.py`, en plus : `pip install "psycopg[binary]"` (ou `psycopg2` s'il est deja installe).
+
+Tests : `pip install pytest`, puis `python -m pytest tests`.
 
 Python 3.10 ou plus (usage de `X | None` dans les annotations de type).
 
