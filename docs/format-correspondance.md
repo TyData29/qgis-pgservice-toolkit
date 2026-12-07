@@ -4,14 +4,14 @@ Les tables de correspondance decrivent ce que deviennent les tables, vues et col
 
 Elles vivent dans la base reorganisee, dans le schema `reorga_cfg` (nom par defaut des outils, modifiable avec leur option `--schema`). On les cree avec [sql/correspondance.sql](../sql/correspondance.sql), qui peut etre relance sans risque. On les remplit a la main (pgAdmin, ou QGIS avec des listes deroulantes) ou par script.
 
-Version du format : 2. Le script de creation ajoute aux tables existantes ce qui leur manque.
+Version du format : 3. Le script de creation ajoute aux tables existantes ce qui leur manque.
 
 ## Les tables
 
 | Table | Une ligne par | Contenu |
 |---|---|---|
 | `profil` | profil d'acces | Nom et description : `saisie_eau`, `consultation`, `cadastre_proprietaires`... |
-| `relation` | table ou vue actuelle | Nouvel emplacement physique, lot, action (`repointer` ou `signaler`), etat d'avancement, note de travail. |
+| `relation` | table ou vue actuelle | Nouvel emplacement physique, lot, action (`repointer` ou `signaler`), etat d'avancement, description (commentaire de la relation dans la base), note de travail. |
 | `cible` | relation et profil | Relation que lit une couche selon le profil du projet, avec sa cle, son type de geometrie et son SRID. Un profil vide est la cible par defaut. |
 | `colonne` | colonne renommee | Ancien et nouveau nom. Un profil vide vaut pour toutes les cibles. Un nouveau nom vide : la colonne n'existe pas dans la cible. |
 | `projet_profil` | regle | Motif de chemin de projet et profil associe, examines dans l'ordre. |

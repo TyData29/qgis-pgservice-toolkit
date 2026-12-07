@@ -32,6 +32,7 @@ create table if not exists relation (
 alter table relation add column if not exists etat text not null default 'a_faire'
     check (etat in ('a_faire', 'applique', 'termine'));
 alter table relation add column if not exists etat_le timestamptz;
+alter table relation add column if not exists description text;
 
 -- Ce que lit une couche, selon le profil du projet (profil vide : cible par defaut)
 create table if not exists cible (
@@ -91,6 +92,7 @@ comment on column relation.action is 'repointer : les couches sont reecrites ver
 comment on column relation.etat is 'a_faire : la base n''a pas change. applique : relation deplacee, vue de transition a l''ancien nom. termine : vue de transition retiree. Mis a jour par les scripts generes (appliquer, annuler, fin_transition), ou a la main pour une relation traitee autrement.';
 comment on column relation.etat_le is 'Date du dernier changement d''etat.';
 comment on column relation.commentaire is 'Note de travail (point a verifier, decision a prendre). N''est pas reporte dans la base.';
+comment on column relation.description is 'Commentaire de la relation a son nouvel emplacement (COMMENT ON) : ce qu''elle contient, d''ou elle vient. Vide : le commentaire actuel est garde.';
 
 comment on table cible is 'Relation que lit une couche selon le profil de son projet, quand ce n''est pas le nouvel emplacement physique (vue de consultation, vue sans donnees personnelles...).';
 comment on column cible.profil_id is 'Profil concerne. Vide : cible par defaut, pour les projets dont le profil n''a pas de ligne.';
