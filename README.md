@@ -58,7 +58,7 @@ Une couche qui porte deja le service cible est laissee telle quelle : relancer l
 Repointe les couches PostgreSQL des projets `.qgs`/`.qgz` apres une reorganisation de la base : tables deplacees ou renommees, colonnes renommees. Les changements sont lus dans les tables de correspondance (voir plus bas), dans la base elle-meme.
 
 ```
-python repoint_qgis.py <racine> --conn "service=sig" --service sig [--schema cfg_reorga] [--lot LOT] [--apply] [--backup-dir DOSSIER] [--log FICHIER]
+python repoint_qgis.py <racine> --conn "service=sig" --service sig [--schema reorga_cfg] [--lot LOT] [--apply] [--backup-dir DOSSIER] [--log FICHIER]
 python repoint_qgis.py --liste panel.txt --conn "service=sig" --service sig --backup-dir DOSSIER [--apply] ...
 ```
 

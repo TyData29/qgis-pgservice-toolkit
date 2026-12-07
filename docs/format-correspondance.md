@@ -2,7 +2,7 @@
 
 Les tables de correspondance decrivent ce que deviennent les tables, vues et colonnes d'une base PostgreSQL quand on la reorganise, et ce que doit lire chaque couche QGIS selon le profil de son projet. Elles servent a repointer les projets QGIS vers les nouveaux noms.
 
-Elles vivent dans la base reorganisee, dans le schema `cfg_reorga`. On les cree avec [sql/correspondance.sql](../sql/correspondance.sql), qui peut etre relance sans risque. On les remplit a la main (pgAdmin, ou QGIS avec des listes deroulantes) ou par script.
+Elles vivent dans la base reorganisee, dans le schema `reorga_cfg` (nom par defaut des outils, modifiable avec leur option `--schema`). On les cree avec [sql/correspondance.sql](../sql/correspondance.sql), qui peut etre relance sans risque. On les remplit a la main (pgAdmin, ou QGIS avec des listes deroulantes) ou par script.
 
 Version du format : 1.
 
@@ -68,13 +68,13 @@ Les tables ne sont pas comparees au contenu de la base : l'existence des relatio
 Les tables changent pendant la reorganisation. Pour garder la trace de ce qui a ete applique, on les exporte avant chaque passage et on versionne l'export avec le projet :
 
 ```
-pg_dump -d <base> -n cfg_reorga --data-only --inserts -f correspondance_<date>.sql
+pg_dump -d <base> -n reorga_cfg --data-only --inserts -f correspondance_<date>.sql
 ```
 
 ## Exemple
 
 ```sql
-set search_path = cfg_reorga;
+set search_path = reorga_cfg;
 
 insert into profil (nom, description) values
     ('saisie_eau', 'Projets des agents qui saisissent les reseaux d''eau'),

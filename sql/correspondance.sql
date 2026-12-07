@@ -3,10 +3,10 @@
 -- Format decrit dans docs/format-correspondance.md.
 --
 -- Rejouable : ne cree que ce qui manque, ne supprime rien.
--- Pour un autre nom de schema, remplacer cfg_reorga dans les deux lignes ci-dessous.
+-- Pour un autre nom de schema, remplacer reorga_cfg dans les deux lignes ci-dessous.
 
-create schema if not exists cfg_reorga;
-set search_path = cfg_reorga;
+create schema if not exists reorga_cfg;
+set search_path = reorga_cfg;
 
 -- Profils d'acces des projets QGIS
 create table if not exists profil (
@@ -66,7 +66,13 @@ create table if not exists projet_profil (
     commentaire text
 );
 
-comment on schema cfg_reorga is 'Correspondance entre les anciens et les nouveaux noms des tables, vues et colonnes, pour la reorganisation de la base et le repointage des projets QGIS.';
+-- Commentaire pose sur le schema courant : le nom n'est ecrit qu'en tete du script.
+do $commentaire$
+begin
+    execute format('comment on schema %I is %L', current_schema(),
+        'Correspondance entre les anciens et les nouveaux noms des tables, vues et colonnes, pour la reorganisation de la base et le repointage des projets QGIS.');
+end
+$commentaire$;
 
 comment on table profil is 'Profils d''acces des projets QGIS (saisie, consultation, acces aux donnees personnelles...). Le profil d''un projet decide de la cible de ses couches.';
 comment on column profil.nom is 'Nom court, en minuscules, chiffres et _.';
