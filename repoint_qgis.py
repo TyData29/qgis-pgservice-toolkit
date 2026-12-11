@@ -2,24 +2,32 @@
 """Repointage de projets QGIS apres reorganisation d'une base PostgreSQL.
 
 Lit les tables de correspondance (docs/format-correspondance.md) dans la base,
-puis reecrit les couches PostgreSQL des projets .qgs/.qgz :
+puis reecrit les couches PostgreSQL des projets .qgs/.qgz, et avec --base des
+projets stockes en base (tables qgis_projects) :
 
 - source de la couche : schema, table, cle (key=), colonne geometrique,
-  type de geometrie (type=), SRID (srid=), filtre (sql=) ;
+  type de geometrie (type=), SRID (srid=), filtre (sql=). Une couche sans
+  cle primaire (key='tid') prend la cle primaire de la cible si elle en a une ;
 - noms de champs de la couche : configuration des champs, alias, valeurs par
   defaut, contraintes, table attributaire, formulaire, style, etiquettes,
   proprietes definies par les donnees, champs virtuels, infobulles, actions ;
 - references entre couches : jointures, relations, widgets "Relation de
-  valeur", source enregistree dans l'arbre des couches.
+  valeur", source enregistree dans l'arbre des couches ;
+- mises en page : atlas (couche, nom de page, nom de fichier, tri, filtre),
+  textes et proprietes evaluees pour l'entite de l'atlas, tables attributaires.
+
+Avec --base, les styles des tables layer_styles suivent aussi leur table :
+schema, table, colonne geometrique, noms de champs du QML et du SLD.
 
 La cible de chaque couche depend du profil du projet (table projet_profil).
+Motif d'un projet stocke en base : pg:<schema>/<nom>.
 
 Signale sans modifier, dans le journal :
-- les couches des relations a l'action "signaler" ;
+- les couches et les styles des relations a l'action "signaler" ;
 - les champs absents de la cible encore utilises ;
 - les noms de champs ecrits sans guillemets dans une expression, remplaces
   mais a verifier ;
-- les mises en page qui utilisent une couche dont des champs changent de nom ;
+- les mises en page qui citent encore un ancien nom de champ entre guillemets ;
 - les filtres de widgets "Relation de valeur" qui utilisent current_parent_value().
 
 Seules les couches de la base visee sont traitees : --service et/ou --dbname
@@ -27,10 +35,20 @@ Seules les couches de la base visee sont traitees : --service et/ou --dbname
 
 Usage :
     python repoint_qgis.py <racine> --conn "service=sig" --service sig [--schema reorga_cfg]
-        [--lot LOT] [--apply] [--backup-dir DOSSIER] [--log FICHIER]
+        [--base] [--lot LOT] [--apply] [--backup-dir DOSSIER] [--log FICHIER]
     python repoint_qgis.py --liste panel.txt --conn "service=sig" --service sig --backup-dir DOSSIER [--apply]
+    python repoint_qgis.py --base --conn "service=sig" --service sig [--schema-projets qgis] [--apply]
 
-Le mode par defaut est une simulation : rien n'est ecrit sur le disque.
+Le mode par defaut est une simulation : rien n'est ecrit.
+
+Sauvegardes : fichiers dans <racine>/_backup_repointage/<horodatage> (ou
+--backup-dir) ; projets en base dans <schema>.qgis_projects_bak, styles dans
+<schema>.layer_styles_bak, avec le lot de l'execution. Retour arriere des styles :
+    update <schema>.layer_styles s
+    set f_table_schema = b.f_table_schema, f_table_name = b.f_table_name,
+        f_geometry_column = b.f_geometry_column, styleqml = b.styleqml, stylesld = b.stylesld
+    from <schema>.layer_styles_bak b
+    where b.id = s.id and b.lot = '<lot>';
 """
 from __future__ import annotations
 
@@ -49,6 +67,8 @@ from typing import Callable
 from convert_qgis_pgservice import TOKEN_RE, etree, get_param, mask_password, nom_sauvegarde, write_atomic
 
 PG_PROVIDERS = {"postgres", "postgresraster"}
+ITEM_TABLE_ATTRIBUTAIRE = "65649"  # types d'elements de mise en page QGIS
+ITEM_HTML = "65651"
 BACKUP_PREFIX = "_backup_"
 BACKUP_DIRNAME = "_backup_repointage"
 SCHEMA_DEFAUT = "reorga_cfg"
@@ -362,6 +382,13 @@ def renommer_nom(nom, colonnes, signaler, ou) -> str:
     return nom
 
 
+def renommer_nom_ou_expression(valeur, colonnes, signaler, ou) -> str:
+    """Valeur qui est un nom de champ si elle en est un, sinon une expression."""
+    if valeur in colonnes:
+        return renommer_nom(valeur, colonnes, signaler, ou)
+    return renommer_expression(valeur, colonnes, signaler, ou)
+
+
 # --------------------------------------------------------------------------
 # Champs d'une couche dans le projet
 # --------------------------------------------------------------------------
@@ -444,12 +471,8 @@ def renommer_champs_couche(maplayer, colonnes: dict[str, str | None], signaler: 
 
     # Style : attr est un nom de champ s'il en est un, sinon une expression.
     for el in maplayer.iterfind(".//renderer-v2"):
-        valeur = el.get("attr")
-        if valeur:
-            if valeur in colonnes:
-                el.set("attr", renommer_nom(valeur, colonnes, signaler, "renderer-v2@attr"))
-            else:
-                el.set("attr", renommer_expression(valeur, colonnes, signaler, "renderer-v2@attr"))
+        if el.get("attr"):
+            el.set("attr", renommer_nom_ou_expression(el.get("attr"), colonnes, signaler, "renderer-v2@attr"))
     # Etiquettes : fieldName est un nom de champ ou une expression selon isExpression.
     for el in maplayer.iterfind(".//text-style"):
         valeur = el.get("fieldName")
@@ -473,10 +496,13 @@ class CoucheRepointee:
 class Projet:
     """Repointage d'un document projet QGIS (XML)."""
 
-    def __init__(self, corresp: Correspondance, services: set[str], dbnames: set[str]):
+    def __init__(self, corresp: Correspondance, services: set[str], dbnames: set[str],
+                 cles_primaires: dict[tuple[str, str], list[str]] | None = None):
         self.corresp = corresp
         self.services = services
         self.dbnames = dbnames
+        # (schema, table) -> colonnes de la cle primaire, lues dans la base
+        self.cles_primaires = cles_primaires or {}
 
     def base_visee(self, source: SourcePg) -> bool:
         return (self.services and source.param("service") in self.services) or (
@@ -535,7 +561,8 @@ class Projet:
                 ligne(statut, _id, _nom, _anc, detail=detail)
 
             ds_avant = ds_el.text
-            nouvelle_source = self.repointer_source(source, cible, colonnes, signaler)
+            cle_primaire = self.cles_primaires.get((cible.schema, cible.table))
+            nouvelle_source = self.repointer_source(source, cible, colonnes, signaler, cle_primaire)
             ds_el.text = nouvelle_source
             repointees[id_couche] = CoucheRepointee(colonnes, nouvelle_source)
             statut = "repointee" if nouvelle_source != ds_avant else "source_inchangee"
@@ -553,14 +580,21 @@ class Projet:
         return etree.tostring(tree, xml_declaration=True, encoding="UTF-8", standalone=False), nb_couches
 
     @staticmethod
-    def repointer_source(source: SourcePg, cible: Cible, colonnes, signaler: Signaler) -> str:
+    def repointer_source(source: SourcePg, cible: Cible, colonnes, signaler: Signaler,
+                         cle_primaire: list[str] | None = None) -> str:
+        """cle_primaire : colonnes de la cle primaire de la cible, si elle en a une.
+        Une couche sans cle primaire a la cle tid (identifiant physique de la ligne),
+        qui ne marche pas a travers une vue : elle prend la cle primaire de la cible."""
         source.schema, source.table = cible.schema, cible.table
         if source.geom:
             source.geom = renommer_nom(source.geom, colonnes, signaler, "colonne geometrique")
+        cle = lire_cle(source.param("key"))
         if cible.cle:
             source.poser_param("key", ecrire_cle(lire_cle(cible.cle)))
+        elif cle == ["tid"] and cle_primaire:
+            source.poser_param("key", ecrire_cle(cle_primaire))
+            signaler("cle_tid_remplacee", f"cle tid remplacee par la cle primaire {', '.join(cle_primaire)}")
         else:
-            cle = lire_cle(source.param("key"))
             if cle:
                 nouvelle = [renommer_nom(c, colonnes, signaler, "cle") for c in cle]
                 if nouvelle != cle:
@@ -664,15 +698,72 @@ class Projet:
 
     @staticmethod
     def mises_en_page(root, repointees: dict[str, CoucheRepointee], noms, ligne) -> None:
-        """Les mises en page ne sont pas reecrites : on signale celles qui
-        utilisent une couche dont des champs changent de nom."""
+        """Mises en page : ce qui depend de la couche de l'atlas (nom de page,
+        nom de fichier, tri, filtre, textes et proprietes evaluees pour
+        l'entite courante) et les tables attributaires. Un ancien nom de champ
+        encore cite entre guillemets apres reecriture est signale."""
+        relations = {r.get("id"): r.get("referencingLayer") for r in root.iterfind("./relations/relation")}
         for layout in root.iter("Layout"):
-            texte = etree.tostring(layout, encoding="unicode")
+            nom_mep = layout.get("name", "")
+
+            def signaleur(id_couche):
+                return lambda statut, detail: ligne(statut, id_couche, noms.get(id_couche, ""),
+                                                    detail=f"mise en page {nom_mep} : {detail}")
+
+            atlas = layout.find("Atlas")
+            id_atlas = atlas.get("coverageLayer") if atlas is not None else None
+            if id_atlas in repointees:
+                colonnes, signaler = repointees[id_atlas].colonnes, signaleur(id_atlas)
+                if atlas.get("coverageLayerSource"):
+                    atlas.set("coverageLayerSource", repointees[id_atlas].source)
+                if atlas.get("pageNameExpression"):
+                    atlas.set("pageNameExpression", renommer_nom_ou_expression(
+                        atlas.get("pageNameExpression"), colonnes, signaler, "atlas@pageNameExpression"))
+                for attr in ("filenamePattern", "sortKey", "featureFilter"):
+                    if atlas.get(attr):
+                        atlas.set(attr, renommer_expression(atlas.get(attr), colonnes, signaler, f"atlas@{attr}"))
+                for el in layout.iter():
+                    if el.get("labelText"):
+                        el.set("labelText", renommer_gabarit(el.get("labelText"), colonnes, signaler, "etiquette"))
+                    if el.get("type") == ITEM_HTML and el.get("html") and el.get("evaluateExpressions") in ("true", "1"):
+                        el.set("html", renommer_gabarit(el.get("html"), colonnes, signaler, "cadre HTML"))
+                for opt in layout.iterfind(".//Option[@name='expression']"):
+                    if opt.get("value"):
+                        opt.set("value", renommer_expression(opt.get("value"), colonnes, signaler, "propriete definie par les donnees"))
+
+            for table in layout.iter():
+                if table.get("type") != ITEM_TABLE_ATTRIBUTAIRE:
+                    continue
+                if table.get("vectorLayer") in repointees and table.get("vectorLayerSource"):
+                    table.set("vectorLayerSource", repointees[table.get("vectorLayer")].source)
+                origine = table.get("source", "0")
+                if origine == "1":  # entite courante de l'atlas
+                    id_table = id_atlas
+                elif origine == "2":  # entites filles d'une relation
+                    id_table = relations.get(table.get("relationId"))
+                else:
+                    id_table = table.get("vectorLayer")
+                if id_table not in repointees:
+                    continue
+                colonnes, signaler = repointees[id_table].colonnes, signaleur(id_table)
+                for col in table.iter("column"):
+                    if col.get("attribute"):
+                        col.set("attribute", renommer_nom_ou_expression(col.get("attribute"), colonnes, signaler,
+                                                                        "table attributaire"))
+                if table.get("featureFilter"):
+                    table.set("featureFilter", renommer_expression(table.get("featureFilter"), colonnes, signaler,
+                                                                   "filtre de table attributaire"))
+
+            textes = [v for el in layout.iter() for v in el.attrib.values()]
+            textes += [el.text for el in layout.iter() if el.text]
+            texte = "\n".join(textes)
             for id_couche, couche in repointees.items():
-                anciens = [a for a, n in couche.colonnes.items() if n != a]
-                if anciens and id_couche in texte:
+                if id_couche not in texte:
+                    continue
+                restants = sorted(a for a, n in couche.colonnes.items() if n != a and f'"{a}"' in texte)
+                if restants:
                     ligne("mise_en_page_a_verifier", id_couche, noms.get(id_couche, ""),
-                          detail=f"mise en page {layout.get('name', '')} : champs renommes {', '.join(sorted(anciens))}")
+                          detail=f"mise en page {nom_mep} : anciens noms de champs encore cites {', '.join(restants)}")
 
 
 # --------------------------------------------------------------------------
@@ -684,6 +775,11 @@ def traiter_fichier(path: Path, projet: Projet, rows: list[dict]) -> tuple[bytes
     chemin = str(path.resolve())
     if path.suffix.lower() != ".qgz":
         return projet.traiter(data, chemin, str(path), rows)
+    return traiter_qgz(data, projet, chemin, str(path), rows)
+
+
+def traiter_qgz(data: bytes, projet: Projet, chemin: str, chemin_log: str, rows: list[dict]) -> tuple[bytes | None, int]:
+    """Projet .qgz : le .qgs interne est reecrit, les autres fichiers (.qgd...) sont gardes tels quels."""
     with zipfile.ZipFile(io.BytesIO(data)) as zin:
         infos = zin.infolist()
         noms_qgs = [i.filename for i in infos if i.filename.lower().endswith(".qgs")]
@@ -691,7 +787,7 @@ def traiter_fichier(path: Path, projet: Projet, rows: list[dict]) -> tuple[bytes
             return None, 0
         contenus = {i.filename: (i, zin.read(i.filename)) for i in infos}
     nom_qgs = noms_qgs[0]
-    nouveau, nb = projet.traiter(contenus[nom_qgs][1], chemin, f"{path}!{nom_qgs}", rows)
+    nouveau, nb = projet.traiter(contenus[nom_qgs][1], chemin, f"{chemin_log}!{nom_qgs}", rows)
     if nouveau is None:
         return None, 0
     contenus[nom_qgs] = (contenus[nom_qgs][0], nouveau)
@@ -728,10 +824,288 @@ def collecter_projets(racine: Path | None, liste: Path | None, backup_dir: Path 
     )
 
 
+# --------------------------------------------------------------------------
+# Base : cles primaires, projets stockes en base, styles enregistres en base
+# --------------------------------------------------------------------------
+
+TABLE_STYLES = "layer_styles"
+TABLE_STYLES_BAK = "layer_styles_bak"
+COLONNES_STYLES = ("id", "f_table_catalog", "f_table_schema", "f_table_name", "f_geometry_column", "styleqml")
+
+REQUETE_CLES = """
+select n.nspname::text, c.relname::text, array_agg(a.attname::text order by k.ordre)
+from pg_index i
+join pg_class c on c.oid = i.indrelid
+join pg_namespace n on n.oid = c.relnamespace
+cross join lateral unnest(i.indkey::int2[]) with ordinality as k(attnum, ordre)
+join pg_attribute a on a.attrelid = c.oid and a.attnum = k.attnum
+where i.indisprimary
+group by n.nspname, c.relname
+"""
+
+# Tables (pas les vues : une vue de transition porte le meme nom que la table deplacee)
+REQUETE_TABLES = """
+select n.nspname::text
+from pg_class c
+join pg_namespace n on n.oid = c.relnamespace
+where c.relname = %s
+  and c.relkind in ('r', 'p')
+  and has_table_privilege(c.oid, 'select')
+  and exists (select 1 from pg_attribute a where a.attrelid = c.oid and a.attname = %s and not a.attisdropped)
+order by 1
+"""
+
+
+def lire_lignes(conn, requete, params=()) -> list[tuple]:
+    with conn.cursor() as cur:
+        cur.execute(requete, params)
+        resultat = cur.fetchall()
+    conn.rollback()
+    return resultat
+
+
+def charger_cles_primaires(conn) -> dict[tuple[str, str], list[str]]:
+    return {(schema, table): list(colonnes) for schema, table, colonnes in lire_lignes(conn, REQUETE_CLES)}
+
+
+def schemas_avec_table(conn, table: str, colonne: str) -> list[str]:
+    """Schemas qui contiennent une table de ce nom, lisible, avec cette colonne."""
+    return [r[0] for r in lire_lignes(conn, REQUETE_TABLES, (table, colonne))]
+
+
+def ligne_journal(chemin, statut, detail="", id_couche="", nom_couche="", ancienne="", nouvelle="") -> dict:
+    row = dict.fromkeys(LOG_FIELDS, "")
+    row.update(chemin_projet=chemin, statut=statut, detail=detail, id_couche=id_couche,
+               nom_couche=nom_couche, ancienne_relation=ancienne, nouvelle_relation=nouvelle)
+    return row
+
+
+def traiter_projets_base(conn, projet: Projet, schemas: list[str], apply: bool, lot: str,
+                         rows: list[dict]) -> tuple[int, int, list[tuple[str, str]]]:
+    """Projets des tables qgis_projects. Le motif de profil d'un projet est
+    pg:<schema>/<nom>. Chaque projet est traite dans sa propre transaction,
+    ligne verrouillee : la copie dans <schema>.qgis_projects_bak et la mise a
+    jour passent ensemble ou pas du tout."""
+    from convert_qgis_pgservice_db import (
+        TABLE_PROJETS,
+        TABLE_SAUVEGARDE,
+        ZIP_SIGNATURE,
+        creer_table_sauvegarde,
+        lister_projets,
+        psycopg,
+        sql,
+    )
+
+    n_projets, n_modifies, echecs = 0, 0, []
+    for schema in schemas:
+        try:
+            noms = lister_projets(conn, schema)
+            if noms and apply:
+                creer_table_sauvegarde(conn, schema)
+        except psycopg.Error as exc:
+            conn.rollback()
+            motif = str(exc).strip()
+            print(f"  [!] {schema}.{TABLE_PROJETS} : schema ignore ({motif})", file=sys.stderr)
+            echecs.append((f"{schema}.{TABLE_PROJETS}", motif))
+            continue
+        projets = sql.SQL("{}.{}").format(sql.Identifier(schema), sql.Identifier(TABLE_PROJETS))
+        sauvegarde = sql.SQL("{}.{}").format(sql.Identifier(schema), sql.Identifier(TABLE_SAUVEGARDE))
+        for nom in noms:
+            n_projets += 1
+            etiquette = f"pg:{schema}/{nom}"
+            try:
+                with conn.cursor() as cur:
+                    lecture = "select content from {} where name = %s" + (" for update" if apply else "")
+                    cur.execute(sql.SQL(lecture).format(projets), (nom,))
+                    ligne = cur.fetchone()
+                    contenu = bytes(ligne[0]) if ligne and ligne[0] is not None else b""
+                    if not contenu.startswith(ZIP_SIGNATURE):
+                        conn.rollback()
+                        if contenu:
+                            rows.append(ligne_journal(etiquette, "contenu_non_qgz"))
+                        continue
+                    try:
+                        nouveau, nb = traiter_qgz(contenu, projet, etiquette, etiquette, rows)
+                    except (etree.XMLSyntaxError, zipfile.BadZipFile) as exc:
+                        conn.rollback()
+                        print(f"  [!] {etiquette} : illisible ({exc})", file=sys.stderr)
+                        rows.append(ligne_journal(etiquette, "contenu_illisible", str(exc)))
+                        continue
+                    if nouveau is None:
+                        conn.rollback()
+                        continue
+                    if not apply:
+                        conn.rollback()
+                        n_modifies += 1
+                        print(f"  [ ] {etiquette} : {nb} couche(s) seraient repointees (simulation)")
+                        continue
+                    cur.execute(
+                        sql.SQL("insert into {} (name, metadata, content, lot) "
+                                "select name, metadata, content, %s from {} where name = %s").format(sauvegarde, projets),
+                        (lot, nom),
+                    )
+                    cur.execute(sql.SQL("update {} set content = %s where name = %s").format(projets), (nouveau, nom))
+                conn.commit()
+                n_modifies += 1
+                print(f"  [x] {etiquette} : {nb} couche(s) repointee(s)")
+            except psycopg.Error as exc:
+                conn.rollback()
+                print(f"  [!] {etiquette} : ecriture impossible ({str(exc).strip()})", file=sys.stderr)
+                echecs.append((etiquette, str(exc).strip()))
+    return n_projets, n_modifies, echecs
+
+
+def _arbre_xml(texte: str):
+    parser = etree.XMLParser(remove_comments=False, remove_pis=False, strip_cdata=False)
+    return etree.fromstring(texte.encode("utf-8"), parser=parser).getroottree()
+
+
+def renommer_qml(texte: str | None, colonnes, signaler: Signaler) -> str | None:
+    """Style QGIS (QML) : memes reglages par champ que dans un projet."""
+    if not texte or not colonnes:
+        return texte
+    arbre = _arbre_xml(texte)
+    avant = etree.tostring(arbre, encoding="unicode")
+    renommer_champs_couche(arbre.getroot(), colonnes, signaler)
+    apres = etree.tostring(arbre, encoding="unicode")
+    return texte if apres == avant else apres
+
+
+def renommer_sld(texte: str | None, colonnes, signaler: Signaler) -> str | None:
+    """Style SLD : noms de champs des elements PropertyName."""
+    if not texte or not colonnes:
+        return texte
+    arbre = _arbre_xml(texte)
+    modifie = False
+    for el in arbre.iter():
+        if isinstance(el.tag, str) and etree.QName(el).localname == "PropertyName" and el.text:
+            nouveau = renommer_nom(el.text.strip(), colonnes, signaler, "SLD PropertyName")
+            if nouveau != el.text.strip():
+                el.text, modifie = nouveau, True
+    return etree.tostring(arbre, encoding="unicode") if modifie else texte
+
+
+def repointer_style(corresp: Correspondance, style: dict, signaler: Signaler) -> dict | None:
+    """Nouvelles valeurs d'une ligne de layer_styles, ou None si rien ne change.
+    Le style suit la cible du profil par defaut : c'est la table qu'ouvrent les
+    couches des projets sans profil particulier."""
+    relation = corresp.relation(style["f_table_schema"], style["f_table_name"])
+    if relation is None:
+        return None
+    if relation.action == "signaler":
+        signaler("style_signale", "relation supprimee ou archivee")
+        return None
+    cible, colonnes = relation.resoudre(None)
+    geom = style.get("f_geometry_column")
+    nouveau = {
+        "f_table_schema": cible.schema,
+        "f_table_name": cible.table,
+        "f_geometry_column": renommer_nom(geom, colonnes, signaler, "colonne geometrique") if geom else geom,
+        "styleqml": renommer_qml(style.get("styleqml"), colonnes, signaler),
+        "stylesld": renommer_sld(style.get("stylesld"), colonnes, signaler),
+    }
+    if all(nouveau[k] == style.get(k) for k in nouveau):
+        return None
+    return nouveau
+
+
+def traiter_styles_base(conn, corresp: Correspondance, apply: bool, lot: str,
+                        rows: list[dict]) -> tuple[int, int, list[tuple[str, str]]]:
+    """Styles des tables layer_styles, pour la base de la connexion
+    (f_table_catalog). Une transaction par table : copie des lignes modifiees
+    dans <schema>.layer_styles_bak, puis mise a jour."""
+    from convert_qgis_pgservice_db import psycopg, sql
+
+    n_styles, n_modifies, echecs = 0, 0, []
+    for schema in schemas_avec_table(conn, TABLE_STYLES, "styleqml"):
+        etiquette = f"{schema}.{TABLE_STYLES}"
+        table = sql.SQL("{}.{}").format(sql.Identifier(schema), sql.Identifier(TABLE_STYLES))
+        sauvegarde = sql.SQL("{}.{}").format(sql.Identifier(schema), sql.Identifier(TABLE_STYLES_BAK))
+        types = dict(lire_lignes(
+            conn,
+            "select column_name::text, data_type::text from information_schema.columns "
+            "where table_schema = %s and table_name = %s order by ordinal_position",
+            (schema, TABLE_STYLES),
+        ))
+        manquantes = [c for c in COLONNES_STYLES if c not in types]
+        if manquantes:
+            rows.append(ligne_journal(etiquette, "styles_non_traites", f"colonnes absentes : {', '.join(manquantes)}"))
+            continue
+        avec_sld, avec_nom = "stylesld" in types, "stylename" in types
+        try:
+            with conn.cursor() as cur:
+                lecture = sql.SQL(
+                    "select id, f_table_schema, f_table_name, f_geometry_column, styleqml::text, {}, {} "
+                    "from {} where f_table_catalog = current_database()" + (" for update" if apply else "")
+                ).format(
+                    sql.SQL("stylesld::text") if avec_sld else sql.SQL("null"),
+                    sql.SQL("stylename::text") if avec_nom else sql.SQL("null"),
+                    table,
+                )
+                cur.execute(lecture)
+                changements = []
+                for id_style, f_schema, f_table, f_geom, qml, sld, nom_style in cur.fetchall():
+                    n_styles += 1
+                    ancienne = f"{f_schema}.{f_table}"
+
+                    def signaler(statut, detail, _id=id_style, _nom=nom_style, _anc=ancienne):
+                        rows.append(ligne_journal(etiquette, statut, detail, str(_id), _nom or "", _anc))
+
+                    style = {"f_table_schema": f_schema, "f_table_name": f_table, "f_geometry_column": f_geom,
+                             "styleqml": qml, "stylesld": sld}
+                    nouveau = repointer_style(corresp, style, signaler)
+                    if nouveau is None:
+                        continue
+                    changements.append((id_style, nouveau))
+                    rows.append(ligne_journal(etiquette, "style_repointe", "", str(id_style), nom_style or "", ancienne,
+                                              f"{nouveau['f_table_schema']}.{nouveau['f_table_name']}"))
+                if not changements or not apply:
+                    conn.rollback()
+                    n_modifies += len(changements)
+                    if changements:
+                        print(f"  [ ] {etiquette} : {len(changements)} style(s) seraient repointes (simulation)")
+                    continue
+                cur.execute(sql.SQL("create table if not exists {} (like {})").format(sauvegarde, table))
+                cur.execute(sql.SQL("alter table {} add column if not exists sauvegarde_le timestamptz not null default now()").format(sauvegarde))
+                cur.execute(sql.SQL("alter table {} add column if not exists lot text").format(sauvegarde))
+                colonnes = sql.SQL(", ").join(sql.Identifier(c) for c in types)
+                cur.execute(
+                    sql.SQL("insert into {} ({}, lot) select {}, %s from {} where id = any(%s)").format(
+                        sauvegarde, colonnes, colonnes, table),
+                    (lot, [c[0] for c in changements]),
+                )
+
+                def valeur_xml(colonne):
+                    return sql.SQL("xmlparse(document %s)") if types.get(colonne) == "xml" else sql.SQL("%s")
+
+                maj = sql.SQL("update {} set f_table_schema = %s, f_table_name = %s, f_geometry_column = %s, "
+                              "styleqml = {}{} where id = %s").format(
+                    table, valeur_xml("styleqml"),
+                    sql.SQL(", stylesld = {}").format(valeur_xml("stylesld")) if avec_sld else sql.SQL(""),
+                )
+                for id_style, n in changements:
+                    params = [n["f_table_schema"], n["f_table_name"], n["f_geometry_column"], n["styleqml"]]
+                    params += [n["stylesld"]] if avec_sld else []
+                    cur.execute(maj, params + [id_style])
+            conn.commit()
+            n_modifies += len(changements)
+            print(f"  [x] {etiquette} : {len(changements)} style(s) repointe(s)")
+        except psycopg.Error as exc:
+            conn.rollback()
+            print(f"  [!] {etiquette} : ecriture impossible ({str(exc).strip()})", file=sys.stderr)
+            echecs.append((etiquette, str(exc).strip()))
+    return n_styles, n_modifies, echecs
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("racine", type=Path, nargs="?", help="Dossier racine des projets QGIS")
     parser.add_argument("--liste", type=Path, help="Fichier texte listant les projets, un chemin par ligne")
+    parser.add_argument("--base", action="store_true",
+                        help="Traiter aussi, dans la base de --conn, les projets des tables qgis_projects "
+                             "et les styles des tables layer_styles")
+    parser.add_argument("--schema-projets", dest="schemas_projets", action="append", default=[], metavar="NOM",
+                        help="Avec --base : schema contenant une table qgis_projects, repetable (defaut : tous)")
     parser.add_argument("--conn", required=True, help='Connexion a la base qui porte la correspondance (ex: "service=sig")')
     parser.add_argument("-W", action="store_true", dest="demander_mdp", help="Demander le mot de passe")
     parser.add_argument("--schema", default=SCHEMA_DEFAUT, help=f"Schema des tables de correspondance (defaut : {SCHEMA_DEFAUT})")
@@ -741,14 +1115,18 @@ def main() -> None:
                         help="Base (dbname=) des couches a traiter, repetable")
     parser.add_argument("--lot", dest="lots", action="append", default=[], metavar="LOT",
                         help="Ne traiter que les relations de ce lot, repetable")
-    parser.add_argument("--apply", action="store_true", help="Ecrit reellement les fichiers (defaut : simulation)")
+    parser.add_argument("--apply", action="store_true", help="Ecrit reellement (defaut : simulation)")
     parser.add_argument("--backup-dir", type=Path, default=None,
-                        help=f"Dossier de sauvegarde (defaut en mode dossier : <racine>/{BACKUP_DIRNAME})")
+                        help=f"Dossier de sauvegarde des fichiers (defaut en mode dossier : <racine>/{BACKUP_DIRNAME})")
     parser.add_argument("--log", type=Path, default=Path("journal_repointage.csv"))
     args = parser.parse_args()
 
-    if bool(args.racine) == bool(args.liste):
+    if args.racine and args.liste:
         sys.exit("Indiquer soit un dossier racine, soit --liste, pas les deux.")
+    if not (args.racine or args.liste or args.base):
+        sys.exit("Indiquer un dossier racine, --liste ou --base.")
+    if args.schemas_projets and not args.base:
+        sys.exit("--schema-projets ne sert qu'avec --base.")
     if not args.services and not args.dbnames:
         sys.exit("Indiquer la base visee avec --service et/ou --dbname : seules ses couches sont repointees.")
     if args.liste and args.apply and not args.backup_dir:
@@ -756,50 +1134,79 @@ def main() -> None:
 
     from convert_qgis_pgservice_db import connecter  # psycopg n'est requis qu'ici
 
-    with connecter(args.conn, args.demander_mdp) as conn:
-        corresp = charger_correspondance(conn, args.schema, set(args.lots) or None)
-    erreurs = corresp.controler()
-    if erreurs:
-        print("Correspondance incoherente, rien n'a ete modifie :", file=sys.stderr)
-        for e in erreurs:
-            print(f"  - {e}", file=sys.stderr)
-        sys.exit(2)
-    print(f"{len(corresp.relations)} relation(s) chargee(s) depuis {args.schema}, {len(corresp.regles)} regle(s) de profil.")
-
     horodatage = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
-    base_sauvegarde = args.backup_dir or (args.racine / BACKUP_DIRNAME if args.racine else None)
-    backup_dir = base_sauvegarde / horodatage if base_sauvegarde else None
-
-    projet = Projet(corresp, set(args.services), set(args.dbnames))
+    lot = f"{horodatage}_repointage"
     rows: list[dict] = []
-    n_modifies = n_illisibles = 0
-    echecs: list[tuple[Path, str]] = []
-    projets = collecter_projets(args.racine, args.liste, base_sauvegarde)
+    n_projets = n_modifies = n_illisibles = 0
+    echecs: list[tuple[str, str]] = []
+    bilan_base: list[str] = []
+    backup_dir = None
 
-    for path in projets:
-        try:
-            nouveau, nb = traiter_fichier(path, projet, rows)
-        except (etree.XMLSyntaxError, zipfile.BadZipFile, OSError) as exc:
-            print(f"  [!] {path} : illisible ({exc.__class__.__name__}: {exc})", file=sys.stderr)
-            n_illisibles += 1
-            continue
-        if nouveau is None:
-            continue
-        n_modifies += 1
-        if not args.apply:
-            print(f"  [ ] {path} : {nb} couche(s) seraient repointees (simulation)")
-            continue
-        try:
-            dest = backup_dir / nom_sauvegarde(path, args.racine)
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(path.read_bytes())
-            write_atomic(path, nouveau)
-        except OSError as exc:
-            print(f"  [!] {path} : ecriture impossible ({exc.__class__.__name__}: {exc})", file=sys.stderr)
-            echecs.append((path, f"{exc.__class__.__name__}: {exc}"))
-            n_modifies -= 1
-            continue
-        print(f"  [x] {path} : {nb} couche(s) repointee(s)")
+    conn = connecter(args.conn, args.demander_mdp)
+    try:
+        corresp = charger_correspondance(conn, args.schema, set(args.lots) or None)
+        erreurs = corresp.controler()
+        if erreurs:
+            print("Correspondance incoherente, rien n'a ete modifie :", file=sys.stderr)
+            for e in erreurs:
+                print(f"  - {e}", file=sys.stderr)
+            sys.exit(2)
+        print(f"{len(corresp.relations)} relation(s) chargee(s) depuis {args.schema}, {len(corresp.regles)} regle(s) de profil.")
+        projet = Projet(corresp, set(args.services), set(args.dbnames), charger_cles_primaires(conn))
+
+        if args.racine or args.liste:
+            base_sauvegarde = args.backup_dir or (args.racine / BACKUP_DIRNAME if args.racine else None)
+            backup_dir = base_sauvegarde / horodatage if base_sauvegarde else None
+            projets = collecter_projets(args.racine, args.liste, base_sauvegarde)
+            n_projets += len(projets)
+            for path in projets:
+                try:
+                    nouveau, nb = traiter_fichier(path, projet, rows)
+                except (etree.XMLSyntaxError, zipfile.BadZipFile, OSError) as exc:
+                    print(f"  [!] {path} : illisible ({exc.__class__.__name__}: {exc})", file=sys.stderr)
+                    n_illisibles += 1
+                    continue
+                if nouveau is None:
+                    continue
+                if not args.apply:
+                    n_modifies += 1
+                    print(f"  [ ] {path} : {nb} couche(s) seraient repointees (simulation)")
+                    continue
+                try:
+                    dest = backup_dir / nom_sauvegarde(path, args.racine)
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(path.read_bytes())
+                    write_atomic(path, nouveau)
+                except OSError as exc:
+                    print(f"  [!] {path} : ecriture impossible ({exc.__class__.__name__}: {exc})", file=sys.stderr)
+                    echecs.append((str(path), f"{exc.__class__.__name__}: {exc}"))
+                    continue
+                n_modifies += 1
+                print(f"  [x] {path} : {nb} couche(s) repointee(s)")
+
+        if args.base:
+            conn.rollback()
+            with conn.cursor() as cur:
+                cur.execute("set lock_timeout = '10s'")
+            conn.commit()
+            disponibles = schemas_avec_table(conn, "qgis_projects", "content")
+            absents = [s for s in args.schemas_projets if s not in disponibles]
+            if absents:
+                sys.exit(f"Pas de table qgis_projects lisible dans : {', '.join(absents)}")
+            schemas = args.schemas_projets or disponibles
+            print(f"Tables qgis_projects : {', '.join(schemas) or 'aucune'}")
+            nb_base, modifies_base, echecs_base = traiter_projets_base(conn, projet, schemas, args.apply, lot, rows)
+            n_projets += nb_base
+            n_modifies += modifies_base
+            echecs += echecs_base
+            nb_styles, styles_modifies, echecs_styles = traiter_styles_base(conn, corresp, args.apply, lot, rows)
+            echecs += echecs_styles
+            bilan_base.append(f"{nb_base} projet(s) en base parcouru(s), {modifies_base} "
+                              f"{'repointe(s)' if args.apply else 'a repointer'}.")
+            bilan_base.append(f"{nb_styles} style(s) en base parcouru(s), {styles_modifies} "
+                              f"{'repointe(s)' if args.apply else 'a repointer'}.")
+    finally:
+        conn.close()
 
     with args.log.open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=LOG_FIELDS)
@@ -810,21 +1217,26 @@ def main() -> None:
     for row in rows:
         par_statut[row["statut"]] = par_statut.get(row["statut"], 0) + 1
 
-    print(f"\n{len(projets)} fichiers projet parcourus ({n_illisibles} illisibles).")
-    print(f"{n_modifies} projet(s) {'repointes' if args.apply else 'a repointer'}.")
+    print(f"\n{n_projets} projet(s) parcouru(s) ({n_illisibles} fichier(s) illisible(s)).")
+    print(f"{n_modifies} projet(s) {'repointe(s)' if args.apply else 'a repointer'}.")
+    for texte in bilan_base:
+        print(texte)
     print(f"Journal detaille : {args.log}\n")
     print("Repartition par statut :")
     for statut, n in sorted(par_statut.items(), key=lambda kv: -kv[1]):
         print(f"  {statut} : {n}")
     if echecs:
-        print(f"\n{len(echecs)} projet(s) non ecrits (verrouilles ou inaccessibles) :")
-        for path, motif in echecs:
-            print(f"  {path} : {motif}")
-        print("Relancer le script sur ces projets une fois qu'ils sont fermes.")
+        print(f"\n{len(echecs)} element(s) non ecrit(s) (verrouilles ou inaccessibles) :")
+        for etiquette, motif in echecs:
+            print(f"  {etiquette} : {motif}")
+        print("Relancer le script sur ces elements une fois les projets fermes.")
     if not args.apply:
         print("\nSimulation uniquement, rien n'a ete ecrit. Relancer avec --apply pour repointer reellement.")
-    elif n_modifies:
-        print(f"\nSauvegardes des originaux dans {backup_dir}")
+    else:
+        if backup_dir and n_modifies:
+            print(f"\nSauvegardes des fichiers dans {backup_dir}")
+        if args.base:
+            print(f"Sauvegardes en base dans <schema>.qgis_projects_bak et <schema>.{TABLE_STYLES_BAK}, lot {lot}")
     sys.exit(1 if echecs else 0)
 
 

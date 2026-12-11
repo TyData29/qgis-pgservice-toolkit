@@ -55,23 +55,39 @@ Une couche qui porte deja le service cible est laissee telle quelle : relancer l
 
 ### repoint_qgis.py
 
-Repointe les couches PostgreSQL des projets `.qgs`/`.qgz` apres une reorganisation de la base : tables deplacees ou renommees, colonnes renommees. Les changements sont lus dans les tables de correspondance (voir plus bas), dans la base elle-meme.
+Repointe les couches PostgreSQL des projets QGIS apres une reorganisation de la base : tables deplacees ou renommees, colonnes renommees. Les changements sont lus dans les tables de correspondance (voir plus bas), dans la base elle-meme.
 
 ```
-python repoint_qgis.py <racine> --conn "service=sig" --service sig [--schema reorga_cfg] [--lot LOT] [--apply] [--backup-dir DOSSIER] [--log FICHIER]
+python repoint_qgis.py <racine> --conn "service=sig" --service sig [--schema reorga_cfg] [--base] [--lot LOT] [--apply] [--backup-dir DOSSIER] [--log FICHIER]
 python repoint_qgis.py --liste panel.txt --conn "service=sig" --service sig --backup-dir DOSSIER [--apply] ...
+python repoint_qgis.py --base --conn "service=sig" --service sig [--schema-projets qgis] [--apply] ...
 ```
+
+- Projets traites : les fichiers `.qgs`/`.qgz` d'un dossier ou d'une liste, et avec `--base` les projets stockes dans la base de `--conn`. Toutes les tables `qgis_projects` de la base sont trouvees ; `--schema-projets` (repetable) restreint le parcours.
+- Avec `--base`, les styles enregistres en base suivent aussi leur table : dans chaque table `layer_styles`, les lignes de la base de `--conn` dont la table a bouge prennent le nouveau schema, la nouvelle table, la nouvelle colonne geometrique, et les noms de champs du QML et du SLD.
 
 - Seules les couches de la base visee sont traitees : `--service` et/ou `--dbname`, au moins un des deux, repetables.
-- Ce qui est reecrit : la source de la couche (schema, table, cle, colonne geometrique, type, SRID, filtre), les noms de champs de la couche (configuration, alias, valeurs par defaut, contraintes, table attributaire, formulaire, style, etiquettes, diagrammes, proprietes definies par les donnees, champs virtuels, infobulles, actions), les references entre couches (jointures et champs joints, relations et leurs copies dans chaque couche, widgets "Relation de valeur" avec cle, valeur, groupe, tri, description et filtre, source dans l'arbre des couches).
-- La cible de chaque couche depend du profil du projet : par exemple une vue sans donnees personnelles par defaut, la table complete pour les projets des agents autorises.
-- Ce qui est signale dans le journal sans etre modifie : les couches des relations supprimees ou archivees, les champs absents de la cible quand ils sont utilises (style, expression, formulaire...), les mises en page qui utilisent un champ renomme, les filtres de widgets "Relation de valeur" qui utilisent `current_parent_value()`. Les noms de champs ecrits sans guillemets dans une expression sont remplaces et signales.
+- Ce qui est reecrit : la source de la couche (schema, table, cle, colonne geometrique, type, SRID, filtre), avec la cle primaire de la cible pour une couche sans cle primaire (`key='tid'`), les noms de champs de la couche (configuration, alias, valeurs par defaut, contraintes, table attributaire, formulaire, style, etiquettes, diagrammes, proprietes definies par les donnees, champs virtuels, infobulles, actions), les references entre couches (jointures et champs joints, relations et leurs copies dans chaque couche, widgets "Relation de valeur" avec cle, valeur, groupe, tri, description et filtre, source dans l'arbre des couches), les mises en page (atlas : couche, nom de page, nom de fichier, tri et filtre ; textes, cadres HTML et proprietes evaluees pour l'entite de l'atlas ; tables attributaires : colonnes, tri, filtre).
+- La cible de chaque couche depend du profil du projet : par exemple une vue sans donnees personnelles par defaut, la table complete pour les projets des agents autorises. Un projet stocke en base a pour chemin `pg:<schema>/<nom>`. Un style en base suit la cible du profil par defaut.
+- Ce qui est signale dans le journal sans etre modifie : les couches et les styles des relations supprimees ou archivees, les champs absents de la cible quand ils sont utilises (style, expression, formulaire...), les mises en page qui citent encore un ancien nom de champ entre guillemets (par exemple une etiquette hors atlas), les filtres de widgets "Relation de valeur" qui utilisent `current_parent_value()`. Les noms de champs ecrits sans guillemets dans une expression sont remplaces et signales.
 - `--lot` (repetable) limite le passage aux relations d'un lot.
 - La correspondance est controlee avant tout traitement : une incoherence arrete le script sans rien modifier.
 
-Les sauvegardes vont par defaut dans `<racine>/_backup_repointage/<horodatage>`. Les dossiers `_backup_*` sous la racine et le dossier `--backup-dir` ne sont jamais parcourus.
+Les sauvegardes des fichiers vont par defaut dans `<racine>/_backup_repointage/<horodatage>`. Les dossiers `_backup_*` sous la racine et le dossier `--backup-dir` ne sont jamais parcourus. En base, la ligne d'origine est copiee dans `<schema>.qgis_projects_bak` ou `<schema>.layer_styles_bak`, avec le lot de l'execution, dans la meme transaction que la mise a jour. Retour arriere des projets : comme pour `convert_qgis_pgservice_db.py`. Retour arriere des styles :
 
-Relancer le script ne change rien aux couches deja repointees.
+```sql
+update <schema>.layer_styles s
+set f_table_schema = b.f_table_schema, f_table_name = b.f_table_name,
+    f_geometry_column = b.f_geometry_column, styleqml = b.styleqml, stylesld = b.stylesld
+from <schema>.layer_styles_bak b
+where b.id = s.id and b.lot = '<lot>';
+```
+
+Un projet ouvert pendant le repointage et enregistre ensuite ecrase la version repointee : repointer projets fermes.
+
+Relancer le script ne change rien aux couches ni aux styles deja repointes.
+
+QGIS lit et ecrit ses styles dans la table `layer_styles` trouvee par le `search_path`, en general celle de `public`. Il ne la cree pas si une table `layer_styles` existe deja dans un autre schema : l'enregistrement d'un style en base echoue alors.
 
 Apres un passage, lancer `controler_projets.py` pour verifier que les projets s'ouvrent.
 
@@ -86,11 +102,13 @@ Se lance avec le Python de QGIS, sur un poste qui accede a la base :
 ```
 "C:\Program Files\QGIS 3.40.10\bin\python-qgis-ltr.bat" controler_projets.py <racine> [--service NOM] [--dbname NOM] [--log controle_projets.csv]
 "C:\Program Files\QGIS 3.40.10\bin\python-qgis-ltr.bat" controler_projets.py --liste panel.txt ...
+"C:\Program Files\QGIS 3.40.10\bin\python-qgis-ltr.bat" controler_projets.py --base "service=sig" ...
 ```
 
 - `--service` et `--dbname` (repetables) limitent le controle aux couches d'une base. Sans eux, toutes les couches PostgreSQL sont controlees.
+- `--base "service=sig"` controle aussi tous les projets des tables `qgis_projects` de cette base, seul ou avec un dossier ou une liste.
 - Code de sortie 0 si rien a signaler, 1 sinon. Le detail est dans le journal CSV.
-- Les mises en page ne sont pas controlees : `repoint_qgis.py` signale celles qui utilisent un champ renomme.
+- Les mises en page ne sont pas controlees : `repoint_qgis.py` signale celles qui citent encore un ancien nom de champ.
 
 ### edit_qgis_datasources.py
 
