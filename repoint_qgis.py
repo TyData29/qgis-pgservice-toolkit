@@ -49,6 +49,7 @@ Sauvegardes : fichiers dans <racine>/_backup_repointage/<horodatage> (ou
         f_geometry_column = b.f_geometry_column, styleqml = b.styleqml, stylesld = b.stylesld
     from <schema>.layer_styles_bak b
     where b.id = s.id and b.lot = '<lot>';
+(sans colonne stylesld dans la table : retirer ", stylesld = b.stylesld")
 """
 from __future__ import annotations
 
@@ -1137,7 +1138,7 @@ def main() -> None:
     horodatage = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
     lot = f"{horodatage}_repointage"
     rows: list[dict] = []
-    n_projets = n_modifies = n_illisibles = 0
+    n_fichiers = fichiers_modifies = n_illisibles = 0
     echecs: list[tuple[str, str]] = []
     bilan_base: list[str] = []
     backup_dir = None
@@ -1158,7 +1159,7 @@ def main() -> None:
             base_sauvegarde = args.backup_dir or (args.racine / BACKUP_DIRNAME if args.racine else None)
             backup_dir = base_sauvegarde / horodatage if base_sauvegarde else None
             projets = collecter_projets(args.racine, args.liste, base_sauvegarde)
-            n_projets += len(projets)
+            n_fichiers = len(projets)
             for path in projets:
                 try:
                     nouveau, nb = traiter_fichier(path, projet, rows)
@@ -1169,7 +1170,7 @@ def main() -> None:
                 if nouveau is None:
                     continue
                 if not args.apply:
-                    n_modifies += 1
+                    fichiers_modifies += 1
                     print(f"  [ ] {path} : {nb} couche(s) seraient repointees (simulation)")
                     continue
                 try:
@@ -1181,7 +1182,7 @@ def main() -> None:
                     print(f"  [!] {path} : ecriture impossible ({exc.__class__.__name__}: {exc})", file=sys.stderr)
                     echecs.append((str(path), f"{exc.__class__.__name__}: {exc}"))
                     continue
-                n_modifies += 1
+                fichiers_modifies += 1
                 print(f"  [x] {path} : {nb} couche(s) repointee(s)")
 
         if args.base:
@@ -1196,8 +1197,6 @@ def main() -> None:
             schemas = args.schemas_projets or disponibles
             print(f"Tables qgis_projects : {', '.join(schemas) or 'aucune'}")
             nb_base, modifies_base, echecs_base = traiter_projets_base(conn, projet, schemas, args.apply, lot, rows)
-            n_projets += nb_base
-            n_modifies += modifies_base
             echecs += echecs_base
             nb_styles, styles_modifies, echecs_styles = traiter_styles_base(conn, corresp, args.apply, lot, rows)
             echecs += echecs_styles
@@ -1217,8 +1216,10 @@ def main() -> None:
     for row in rows:
         par_statut[row["statut"]] = par_statut.get(row["statut"], 0) + 1
 
-    print(f"\n{n_projets} projet(s) parcouru(s) ({n_illisibles} fichier(s) illisible(s)).")
-    print(f"{n_modifies} projet(s) {'repointe(s)' if args.apply else 'a repointer'}.")
+    print()
+    if args.racine or args.liste:
+        print(f"{n_fichiers} fichier(s) projet parcouru(s) ({n_illisibles} illisible(s)), {fichiers_modifies} "
+              f"{'repointe(s)' if args.apply else 'a repointer'}.")
     for texte in bilan_base:
         print(texte)
     print(f"Journal detaille : {args.log}\n")
@@ -1233,7 +1234,7 @@ def main() -> None:
     if not args.apply:
         print("\nSimulation uniquement, rien n'a ete ecrit. Relancer avec --apply pour repointer reellement.")
     else:
-        if backup_dir and n_modifies:
+        if backup_dir and fichiers_modifies:
             print(f"\nSauvegardes des fichiers dans {backup_dir}")
         if args.base:
             print(f"Sauvegardes en base dans <schema>.qgis_projects_bak et <schema>.{TABLE_STYLES_BAK}, lot {lot}")

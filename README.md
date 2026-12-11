@@ -83,6 +83,8 @@ from <schema>.layer_styles_bak b
 where b.id = s.id and b.lot = '<lot>';
 ```
 
+Pour une table `layer_styles` sans colonne `stylesld`, retirer `, stylesld = b.stylesld`.
+
 Un projet ouvert pendant le repointage et enregistre ensuite ecrase la version repointee : repointer projets fermes.
 
 Relancer le script ne change rien aux couches ni aux styles deja repointes.

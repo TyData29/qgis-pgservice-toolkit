@@ -309,7 +309,8 @@ def uri_stockage(ds: QgsDataSourceUri, schema: str, nom: str | None = None) -> s
     if nom:
         requete.addQueryItem("project", nom)
     url.setQuery(requete)
-    return url.toString()
+    # Forme encodee, comme QGIS : un nom avec %, # ou espace se relit a l'identique.
+    return bytes(url.toEncoded()).decode("utf-8")
 
 
 def projets_en_base(conninfo: str) -> list[tuple[str, str]]:
