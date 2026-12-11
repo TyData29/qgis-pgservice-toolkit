@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Controle de projets QGIS : couches qui ne s'ouvrent plus, champs inconnus.
 
-Ouvre chaque projet .qgs/.qgz avec QGIS, sans affichage et sans rien modifier,
-puis verifie pour chaque couche PostgreSQL :
+Ouvre chaque projet .qgs/.qgz, ou stocke en base (--base), avec QGIS, sans
+affichage et sans rien modifier, puis verifie pour chaque couche PostgreSQL :
 
 - que la couche s'ouvre (table presente, droits suffisants, cle valide),
   vecteur ou raster ;
@@ -20,6 +20,11 @@ couches doivent pouvoir s'ouvrir) :
     "C:\\Program Files\\QGIS 3.40.10\\bin\\python-qgis-ltr.bat" controler_projets.py <racine>
         [--service NOM] [--dbname NOM] [--log FICHIER]
     ... controler_projets.py --liste panel.txt [--service NOM] ...
+    ... controler_projets.py --base "service=sig" [--service NOM] ...
+
+--base recoit une connexion (service ou parametres libpq) : tous les projets
+des tables qgis_projects de cette base sont controles. Elle se combine avec un
+dossier ou une liste. Dans le journal, un projet en base s'ecrit pg:<schema>/<nom>.
 
 --service et --dbname (repetables) limitent le controle aux couches d'une
 base. Sans eux, toutes les couches PostgreSQL sont controlees.
@@ -45,9 +50,11 @@ try:
         QgsFeatureRequest,
         QgsFields,
         QgsProject,
+        QgsProviderRegistry,
         QgsRenderContext,
         QgsVectorLayer,
     )
+    from qgis.PyQt.QtCore import QUrl, QUrlQuery
 except ImportError:
     sys.exit("Ce script se lance avec le Python de QGIS (python-qgis-ltr.bat ou python-qgis.bat).")
 
@@ -218,14 +225,15 @@ def couche_visee(couche, services: set[str], dbnames: set[str]) -> bool:
     return uri.service() in services or uri.database() in dbnames
 
 
-def controler_projet(path: Path, services: set[str], dbnames: set[str], rows: list[dict]) -> int:
-    ctrl = Controle(str(path), rows)
+def controler_projet(source: str, etiquette: str, services: set[str], dbnames: set[str], rows: list[dict]) -> int:
+    """source : chemin du fichier, ou URI de stockage QGIS d'un projet en base."""
+    ctrl = Controle(etiquette, rows)
     projet = QgsProject.instance()
     projet.clear()
     # Pas de TrustLayerMetadata : QGIS fait ses controles habituels a l'ouverture
     # (unicite de la cle d'une vue, type de geometrie, SRID).
     drapeaux = Qgis.ProjectReadFlag.DontLoadLayouts | Qgis.ProjectReadFlag.DontLoad3DViews
-    if not projet.read(str(path), drapeaux):
+    if not projet.read(source, drapeaux):
         ctrl.signaler(None, "projet_illisible", projet.error() or "lecture impossible")
         return ctrl.nb
 
@@ -267,29 +275,88 @@ def collecter_projets(racine: Path | None, liste: Path | None) -> list[Path]:
     )
 
 
+# Tables qgis_projects (pas les vues : une vue de transition porte le meme nom que la table deplacee)
+REQUETE_SCHEMAS_PROJETS = """
+select n.nspname::text
+from pg_class c
+join pg_namespace n on n.oid = c.relnamespace
+where c.relname = 'qgis_projects'
+  and c.relkind in ('r', 'p')
+  and has_table_privilege(c.oid, 'select')
+order by 1
+"""
+
+
+def uri_stockage(ds: QgsDataSourceUri, schema: str, nom: str | None = None) -> str:
+    """URI de stockage PostgreSQL de QGIS (postgresql:?service=...&schema=...&project=...)."""
+    url, requete = QUrl(), QUrlQuery()
+    url.setScheme("postgresql")
+    url.setHost(ds.host())
+    if ds.port():
+        url.setPort(int(ds.port()))
+    if ds.username():
+        url.setUserName(ds.username())
+    if ds.password():
+        url.setPassword(ds.password())
+    if ds.service():
+        requete.addQueryItem("service", ds.service())
+    if ds.authConfigId():
+        requete.addQueryItem("authcfg", ds.authConfigId())
+    if ds.sslMode() != QgsDataSourceUri.SslPrefer:
+        requete.addQueryItem("sslmode", QgsDataSourceUri.encodeSslMode(ds.sslMode()))
+    requete.addQueryItem("dbname", ds.database())
+    requete.addQueryItem("schema", schema)
+    if nom:
+        requete.addQueryItem("project", nom)
+    url.setQuery(requete)
+    # Forme encodee, comme QGIS : un nom avec %, # ou espace se relit a l'identique.
+    return bytes(url.toEncoded()).decode("utf-8")
+
+
+def projets_en_base(conninfo: str) -> list[tuple[str, str]]:
+    """(URI de stockage, etiquette pg:<schema>/<nom>) des projets de toutes les tables qgis_projects."""
+    ds = QgsDataSourceUri(conninfo)
+    connexion = QgsProviderRegistry.instance().providerMetadata("postgres").createConnection(ds.uri(False), {})
+    stockage = QgsApplication.projectStorageRegistry().projectStorageFromType("postgresql")
+    projets = []
+    for (schema,) in connexion.executeSql(REQUETE_SCHEMAS_PROJETS):
+        for nom in sorted(stockage.listProjects(uri_stockage(ds, schema))):
+            projets.append((uri_stockage(ds, schema, nom), f"pg:{schema}/{nom}"))
+    return projets
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("racine", type=Path, nargs="?", help="Dossier racine des projets QGIS")
     parser.add_argument("--liste", type=Path, help="Fichier texte listant les projets, un chemin par ligne")
+    parser.add_argument("--base", metavar="CONNEXION",
+                        help='Controler aussi les projets stockes dans cette base (ex: "service=sig")')
     parser.add_argument("--service", dest="services", action="append", default=[], metavar="NOM")
     parser.add_argument("--dbname", dest="dbnames", action="append", default=[], metavar="NOM")
     parser.add_argument("--log", type=Path, default=Path("controle_projets.csv"))
     args = parser.parse_args()
-    if bool(args.racine) == bool(args.liste):
+    if args.racine and args.liste:
         sys.exit("Indiquer soit un dossier racine, soit --liste, pas les deux.")
+    if not (args.racine or args.liste or args.base):
+        sys.exit("Indiquer un dossier racine, --liste ou --base.")
 
     app = QgsApplication([], False)
     app.initQgis()
     rows: list[dict] = []
     try:
-        projets = collecter_projets(args.racine, args.liste)
-        for path in projets:
-            if not path.exists():
-                rows.append({"chemin_projet": str(path), "id_couche": "", "nom_couche": "",
-                             "statut": "projet_introuvable", "detail": ""})
-                continue
-            nb = controler_projet(path, set(args.services), set(args.dbnames), rows)
-            print(f"  [{'!' if nb else 'x'}] {path} : {nb} point(s) a voir" if nb else f"  [x] {path}")
+        projets = []
+        if args.racine or args.liste:
+            for path in collecter_projets(args.racine, args.liste):
+                if path.exists():
+                    projets.append((str(path), str(path)))
+                else:
+                    rows.append({"chemin_projet": str(path), "id_couche": "", "nom_couche": "",
+                                 "statut": "projet_introuvable", "detail": ""})
+        if args.base:
+            projets += projets_en_base(args.base)
+        for source, etiquette in projets:
+            nb = controler_projet(source, etiquette, set(args.services), set(args.dbnames), rows)
+            print(f"  [!] {etiquette} : {nb} point(s) a voir" if nb else f"  [x] {etiquette}")
     finally:
         app.exitQgis()
 

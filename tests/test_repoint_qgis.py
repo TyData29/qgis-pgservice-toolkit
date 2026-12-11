@@ -15,6 +15,9 @@ from repoint_qgis import (  # noqa: E402
     ecrire_cle,
     lire_cle,
     renommer_champs_couche,
+    renommer_qml,
+    renommer_sld,
+    repointer_style,
     renommer_expression,
     renommer_gabarit,
     renommer_sql,
@@ -117,7 +120,10 @@ PROJET = f"""<!DOCTYPE qgis PUBLIC 'http://mrcc.com/qgis.dtd' 'SYSTEM'>
     </maplayer>
   </projectlayers>
   <Layouts>
-    <Layout name="Plan reseau"><LayoutItem type="65649" vectorLayer="cana_1"><displayColumns><column attribute="Diametre"/></displayColumns></LayoutItem></Layout>
+    <Layout name="Plan reseau">
+      <LayoutItem type="65641" labelText="Plus gros : [% maximum(&quot;Diametre&quot;) %] mm"/>
+      <LayoutMultiFrame type="65649" vectorLayer="cana_1" source="0"><displayColumns><column attribute="Diametre"/></displayColumns></LayoutMultiFrame>
+    </Layout>
   </Layouts>
 </qgis>
 """
@@ -251,8 +257,11 @@ def test_signalements():
     absents = [r["detail"] for r in rows if r["statut"] == "champ_absent" and r["id_couche"] == "cana_1"]
     assert absents == ["attributeEditorField@name : commentaire_old"]
     assert ("cana_1", "nom_nu_remplace") in statuts
-    assert ("cana_1", "mise_en_page_a_verifier") in statuts
+    # Table attributaire reecrite ; etiquette hors atlas : on ne sait pas de quelle couche elle parle.
+    a_verifier = [r["detail"] for r in rows if r["statut"] == "mise_en_page_a_verifier"]
+    assert a_verifier == ["mise en page Plan reseau : anciens noms de champs encore cites Diametre"]
     root = etree.fromstring(nouveau)
+    assert root.find(".//LayoutMultiFrame/displayColumns/column").get("attribute") == "diametre_mm"
     assert couche(root, "test_1").findtext("datasource") == DS_TEST
 
 
@@ -348,3 +357,106 @@ def test_echappement_comme_qgis():
     relue = SourcePg.lire(s.ecrire())
     assert lire_cle(relue.param("key")) == ["l'id\\x"]
     assert relue.param("srid") == "2154"
+
+
+ATLAS = f"""<qgis>
+  <relations><relation id="rel_1" referencingLayer="cana_1" referencedLayer="secteur_1"/></relations>
+  <projectlayers>
+    <maplayer><id>cana_1</id><datasource>{DS_CANA.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')}</datasource>
+      <layername>Canalisations</layername><provider>postgres</provider></maplayer>
+    <maplayer><id>secteur_1</id><datasource>{DS_SECTEUR}</datasource><layername>Secteurs</layername><provider>postgres</provider></maplayer>
+  </projectlayers>
+  <Layouts>
+    <Layout name="Atlas secteurs">
+      <LayoutItem type="65641" labelText="Secteur [% &quot;Nom secteur&quot; %] ([% id %])"/>
+      <LayoutMultiFrame type="65651" evaluateExpressions="true" html="&lt;h1&gt;[% upper(&quot;Nom secteur&quot;) %]&lt;/h1&gt;"/>
+      <LayoutItem type="65639"><LayoutObject><dataDefinedProperties><Option type="Map"><Option name="properties" type="Map">
+        <Option name="dataDefinedMapScale" type="Map"><Option name="expression" type="QString" value="case when &quot;Nom secteur&quot; = 'Port' then 500 else 2000 end"/></Option>
+      </Option></Option></dataDefinedProperties></LayoutObject></LayoutItem>
+      <LayoutMultiFrame type="65649" vectorLayer="cana_1" vectorLayerSource="ancienne" source="2" relationId="rel_1"
+          featureFilter="&quot;Diametre&quot; &gt; 50">
+        <displayColumns><column attribute="Diametre"/><column attribute="&quot;Date pose&quot; || ' (' || materiau || ')'"/></displayColumns>
+        <sortColumns><column attribute="Date pose"/></sortColumns>
+      </LayoutMultiFrame>
+      <LayoutMultiFrame type="65649" vectorLayer="secteur_1" source="1"><displayColumns><column attribute="Nom secteur"/></displayColumns></LayoutMultiFrame>
+      <Atlas enabled="1" coverageLayer="secteur_1" coverageLayerSource="ancienne" pageNameExpression="Nom secteur"
+          filenamePattern="'atlas_' || &quot;Nom secteur&quot;" sortKey="&quot;Nom secteur&quot;" featureFilter="&quot;Nom secteur&quot; is not null"/>
+    </Layout>
+  </Layouts>
+</qgis>
+"""
+
+
+def test_mise_en_page_atlas_et_tables():
+    nouveau, _, rows = repointer(xml=ATLAS)
+    root = etree.fromstring(nouveau)
+    atlas = root.find(".//Atlas")
+    assert atlas.get("pageNameExpression") == "nom"
+    assert atlas.get("filenamePattern") == "'atlas_' || \"nom\""
+    assert atlas.get("sortKey") == '"nom"'
+    assert atlas.get("featureFilter") == '"nom" is not null'
+    assert 'table="eau"."aep_secteur"' in atlas.get("coverageLayerSource")
+    assert root.find(".//LayoutItem[@type='65641']").get("labelText") == 'Secteur [% "nom" %] ([% id %])'
+    assert root.find(".//LayoutMultiFrame[@type='65651']").get("html") == '<h1>[% upper("nom") %]</h1>'
+    assert "\"nom\" = 'Port'" in root.find(".//Option[@name='expression']").get("value")
+    # Table des entites filles (relation) : champs de la couche fille.
+    filles = root.find(".//LayoutMultiFrame[@relationId='rel_1']")
+    assert [c.get("attribute") for c in filles.iter("column")] == [
+        "diametre_mm", "\"date_pose\" || ' (' || materiau || ')'", "date_pose"]
+    assert filles.get("featureFilter") == '"diametre_mm" > 50'
+    assert 'table="eau"."aep_canalisation"' in filles.get("vectorLayerSource")
+    # Table de l'entite courante de l'atlas
+    assert root.find(".//LayoutMultiFrame[@source='1']/displayColumns/column").get("attribute") == "nom"
+    assert not [r for r in rows if r["statut"] == "mise_en_page_a_verifier"]
+
+
+def test_cle_tid_remplacee_par_la_cle_primaire():
+    ds = "service='sig' key='tid' srid=2154 type=Polygon table=\"reseaux\".\"Secteur\" (geom)"
+    xml = f"<qgis><projectlayers><maplayer><id>s</id><datasource>{ds}</datasource><layername>S</layername>" \
+          "<provider>postgres</provider></maplayer></projectlayers></qgis>"
+    rows = []
+    projet = Projet(correspondance(), {"sig"}, set(), {("eau", "aep_secteur"): ["id_reorga"]})
+    nouveau, _ = projet.traiter(xml.encode(), "p.qgs", "p.qgs", rows)
+    assert "key='id_reorga'" in etree.fromstring(nouveau).findtext(".//datasource")
+    assert any(r["statut"] == "cle_tid_remplacee" for r in rows)
+    # Sans cle primaire connue, tid reste.
+    nouveau, _ = Projet(correspondance(), {"sig"}, set()).traiter(xml.encode(), "p.qgs", "p.qgs", [])
+    assert "key='tid'" in etree.fromstring(nouveau).findtext(".//datasource")
+
+
+QML = """<!DOCTYPE qgis PUBLIC 'http://mrcc.com/qgis.dtd' 'SYSTEM'>
+<qgis version="3.40.10" styleCategories="AllStyleCategories">
+  <renderer-v2 type="categorizedSymbol" attr="Diametre"/>
+  <labeling type="simple"><settings><text-style fieldName="Date pose" isExpression="0"/></settings></labeling>
+  <aliases><alias field="Diametre" index="0" name="Diametre (mm)"/></aliases>
+  <previewExpression>"gid"</previewExpression>
+</qgis>"""
+SLD = """<StyledLayerDescriptor xmlns="http://www.opengis.net/sld" xmlns:ogc="http://www.opengis.net/ogc" version="1.1.0">
+<ogc:Filter><ogc:PropertyIsEqualTo><ogc:PropertyName>Diametre</ogc:PropertyName><ogc:Literal>100</ogc:Literal></ogc:PropertyIsEqualTo></ogc:Filter>
+</StyledLayerDescriptor>"""
+
+
+def test_style_en_base():
+    style = {"f_table_schema": "reseaux", "f_table_name": "Canalisation AEP", "f_geometry_column": "the_geom",
+             "styleqml": QML, "stylesld": SLD}
+    nouveau = repointer_style(correspondance(), style, lambda *_: None)
+    assert (nouveau["f_table_schema"], nouveau["f_table_name"], nouveau["f_geometry_column"]) == (
+        "eau", "aep_canalisation", "geom")
+    qml = etree.fromstring(nouveau["styleqml"].encode())
+    assert qml.find("renderer-v2").get("attr") == "diametre_mm"
+    assert qml.find(".//text-style").get("fieldName") == "date_pose"
+    assert qml.find(".//alias").get("field") == "diametre_mm"
+    assert qml.findtext("previewExpression") == '"id"'
+    assert nouveau["styleqml"].startswith("<!DOCTYPE qgis")
+    assert "<ogc:PropertyName>diametre_mm</ogc:PropertyName>" in nouveau["stylesld"]
+    # Style d'une table qui ne bouge pas, ou d'une relation a signaler
+    assert repointer_style(correspondance(), dict(style, f_table_schema="autre"), lambda *_: None) is None
+    log = []
+    style_test = dict(style, f_table_schema="test", f_table_name="essai_buffer")
+    assert repointer_style(correspondance(), style_test, lambda s, d: log.append(s)) is None
+    assert log == ["style_signale"]
+
+
+def test_style_sans_renommage_inchange():
+    assert renommer_qml(QML, {"autre": "x"}, lambda *_: None) is QML
+    assert renommer_sld(SLD, {"autre": "x"}, lambda *_: None) is SLD
